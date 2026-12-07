@@ -1,0 +1,33 @@
+.vs
+*/*/Debug/*
+*/*/Release/*
+*/Debug/*
+*/Release/*
+Debug/*
+Release/*
+Debug/*.exe
+Release/*.exe
+Debug/*.ilk
+Release/*.ilk
+Debug/*.pdb
+Release/*.pbd
+CGALib/ide/CGALib/Debug/*
+RemoteSystemsTempFiles/
+.metadata/
+bin/*
+build/*
+
+# Archivos personales de Visual Studio
+*.vcxproj.user
+*.suo
+*.user
+.vs/
+
+# Archivos de compilación
+build/
+bin/
+Debug/
+Release/
+
+# Respaldos de Blender
+*.blend1
