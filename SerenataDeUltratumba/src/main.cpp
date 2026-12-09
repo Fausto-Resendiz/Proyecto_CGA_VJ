@@ -1,4 +1,4 @@
-// Serenata de Ultratumba - Primer escenario base
+// Serenata de Ultratumba - Menu principal, pausa, victoria y derrota con mando Xbox
 // Adaptacion de las practicas de Computacion Grafica Avanzada.
 
 #include <cmath>
@@ -14,6 +14,8 @@
 #include <tuple>
 #include <utility>
 #include <limits>
+#include <sstream>
+#include <cstdlib>
 
 #include <GL/glew.h>
 #include <GLFW/glfw3.h>
@@ -23,6 +25,7 @@
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/type_ptr.hpp>
 #include <glm/gtc/quaternion.hpp>
+#include <glm/gtc/constants.hpp>
 
 #include "Headers/FirstPersonCamera.h"
 #include "Headers/Box.h"
@@ -57,6 +60,18 @@ constexpr float MULTIPLICADOR_PASTO_3D = 15.0f;
 constexpr float FACTOR_ALTURA_PASTO = 2.0f;
 
 const char* RUTA_BARDA = "../models/Barda/barda.obj";
+// Emisor de proyectiles: OBJ, MTL y textura original en models/Mariachi/.
+// Cada particula utiliza el mismo OBJ de bala.
+// La malla se carga una sola vez; cada proyectil tiene posicion, velocidad
+// y tiempo de vida. No se agregan humo ni efectos especiales.
+const char* RUTA_BALA = "../models/Mariachi/bala.obj";
+constexpr float VELOCIDAD_BALA = 90.0f;
+constexpr float VIDA_BALA_SEGUNDOS = 1.5f;
+constexpr float LONGITUD_VISUAL_BALA = 0.8f; // Bala mas pequena que el revolver
+constexpr float RADIO_IMPACTO_BALA = 0.35f;
+constexpr int VIDA_INICIAL_MOMIA = 3;
+constexpr int DANO_BALA = 1;
+constexpr size_t MAX_BALAS = 48;
 // El FBX y TODAS sus texturas externas se encuentran en models/Momia/.
 const char* RUTA_MOMIA = "../models/Momia/Momiasanim@Walking.fbx";
 // Clips Mixamo With Skin: misma momia, mismo rig y texturas en models/Momia/.
@@ -78,6 +93,9 @@ constexpr float RANGO_DETECCION_MOMIA = 220.0f;
 constexpr float RANGO_ATAQUE_MOMIA = 9.5f;
 constexpr float RANGO_GOLPE_MOMIA = 10.5f;
 constexpr int DANO_PUNETAZO = 12;
+// Tres rondas sin cargar FBX adicionales: todos reutilizan las mallas/rig.
+constexpr std::array<int, 3> MOMIAS_POR_OLEADA = {{3, 5, 7}};
+constexpr float PAUSA_ENTRE_OLEADAS = DURACION_DYING + 1.3f;
 
 // Dimensiones observadas en el FBX real: la geometria mide aprox. 2.87
 // unidades locales en Z, mientras el nodo del mesh aplica escala 100 y
@@ -111,13 +129,29 @@ constexpr float RADIO_COLISION_MARIACHI = 3.3f;
 constexpr float VELOCIDAD_MARIACHI = 19.0f;
 constexpr float TIEMPO_DISPARO_PRUEBA = 0.65f;
 constexpr float DURACION_MUERTE_MARIACHI = 3.700f; // FBX real
-constexpr float DISTANCIA_CAMARA_JUEGO = 35.0f;
+// Camara mas cercana al personaje y retraccion al encontrar obstaculos.
+// Camara TPS tipo sobre-el-hombro, mas cercana al mariachi.
+constexpr float DISTANCIA_CAMARA_JUEGO = 21.0f;
+constexpr float DISTANCIA_CAMARA_MIN = 10.0f;
+constexpr float DISTANCIA_CAMARA_MAX = 47.0f;
+constexpr float DESPLAZAMIENTO_HOMBRO = 3.5f;
+constexpr float DISTANCIA_MIRADA_ADELANTE = 12.0f;
+// Apuntado con LT: camera mas proxima al hombro derecho, sin perder la vista TPS.
+constexpr float DISTANCIA_CAMARA_APUNTAR = 14.0f;
+constexpr float DESPLAZAMIENTO_HOMBRO_APUNTAR = 5.4f;
+constexpr float DISTANCIA_MIRADA_APUNTAR = 32.0f;
+constexpr float CAMPO_VISION_NORMAL = 45.0f;
+constexpr float CAMPO_VISION_APUNTAR = 38.0f;
+constexpr float VELOCIDAD_TRANSICION_APUNTADO = 12.0f;
+constexpr float RADIO_CAMARA_COLISION = 0.9f;  // Evita situar el ojo pegado a un muro.
+constexpr float MARGEN_CAMARA_OBSTACULO = 1.25f;
 // Mando Xbox: mapeo estandar de GLFW 3.3 (gamepad/XInput en Windows).
-// Stick izquierdo = mover, derecho = camara; RT = animacion de disparo.
+// Stick izquierdo = mover, derecho = camara; LT = apuntar; RT = disparar.
 constexpr float ZONA_MUERTA_STICK = 0.19f;
 constexpr float SENSIBILIDAD_CAMARA_XBOX_X = 2.7f;  // radianes/segundo
 constexpr float SENSIBILIDAD_CAMARA_XBOX_Y = 1.8f;
 constexpr float UMBRAL_GATILLO_DISPARO = 0.45f;
+constexpr float UMBRAL_GATILLO_APUNTAR = 0.45f;
 constexpr float ZOOM_MANDO_POR_SEGUNDO = 24.0f;
 constexpr float CORRECCION_ORIENTACION_MARIACHI = 0.0f; // J: giro temporal de 180 grados
 
@@ -152,13 +186,23 @@ struct EntradaXbox {
     glm::vec2 stickIzquierdo = glm::vec2(0.0f);  // X derecha, Y abajo
     glm::vec2 stickDerecho = glm::vec2(0.0f);    // X derecha, Y abajo
     bool gatilloDerecho = false;
+    bool gatilloIzquierdo = false; // LT: apuntado (mantener presionado).
     bool botonVer = false;         // View/Back, para mostrar colisionadores
+    bool botonInicio = false;      // Start/Menu, pausa y continuar
+    bool botonA = false;           // Confirmar seleccion
+    bool botonB = false;           // Cancelar pausa
+    bool crucetaArriba = false;
+    bool crucetaAbajo = false;
     bool botonLB = false;          // Zoom cercano
     bool botonRB = false;          // Zoom lejano
 };
 EntradaXbox mandoXbox;
 int ultimoMandoDetectado = -2;  // -2: aun no se comprobo
 bool botonVerAnterior = false;
+bool botonInicioAnterior = false;
+bool botonAAnterior = false;
+bool botonBAnterior = false;
+int direccionMenuAnterior = 0;
 bool mostrarLecturasMando = false;  // F8: diagnostico opcional de ejes.
 double proximoRegistroMando = 0.0;
 
@@ -175,6 +219,12 @@ Terrain terreno(-1, -1, TAMANO_TERRENO, 32.0f,
                 "../Textures/heightmap_cementerio_alineado_blendmap.png");
 Model barda;
 bool bardaCargada = false;
+Model modeloBala;
+bool balaCargada = false;
+// Datos en coordenadas OBJ reales: X es el eje longitudinal de la bala.
+const glm::vec3 CENTRO_OBJ_BALA(-0.330265f, 0.774695f, 0.054918f);
+constexpr float LONGITUD_OBJ_BALA = 0.01511f;
+const float ESCALA_MODELO_BALA = LONGITUD_VISUAL_BALA / LONGITUD_OBJ_BALA;
 Model modeloMomia;
 std::array<Model, 4> animacionesExtraMomia;
 std::array<bool, 4> animacionExtraDisponible = {{false, false, false, false}};
@@ -202,11 +252,23 @@ struct EstadoMariachi {
     float segundosMuerte = 0.0f;
 };
 EstadoMariachi mariachi;
+
+struct ParticulaBala {
+    glm::vec3 posicion = glm::vec3(0.0f);
+    glm::vec3 velocidad = glm::vec3(0.0f);
+    float tiempoVida = 0.0f;
+    bool activa = false;
+};
+// Reserva fija: no hay asignaciones de memoria durante un disparo.
+std::array<ParticulaBala, MAX_BALAS> balas;
 // Inicialmente seguimiento al personaje. F alterna con camara libre.
 bool camaraSeguimiento = true;
 float anguloCamaraJuego = 0.0f; // 0 = observa desde +Z hacia -Z
-float inclinacionCamaraJuego = glm::radians(18.0f);
+float inclinacionCamaraJuego = glm::radians(12.0f);
 float distanciaCamaraJuego = DISTANCIA_CAMARA_JUEGO;
+// 0 = camara TPS normal; 1 = camara apuntando. Transicion suave en segundos.
+float mezclaApuntado = 0.0f;
+bool apuntando = false;
 glm::vec3 posicionCamaraDibujo(0.0f);
 // Centro horizontal y apoyo de pies del FBX; calculados desde el AABB.
 glm::vec3 apoyoMomia(0.0f);
@@ -273,20 +335,6 @@ const std::array<InstanciaDecorativa, 10> decoraciones = {{
     {3,  49.0f,  92.0f, -12.0f, 0.95f}
 }};
 
-// Posiciones iniciales conocidas libres. Se conservan de las patrullas previas.
-// Ahora las momias se acercan al mariachi con IA sencilla y deteccion de choques.
-struct PatrullaMomia {
-    glm::vec2 inicio;
-    glm::vec2 fin;
-    float rapidez;
-    float desfase;
-};
-const std::array<PatrullaMomia, 3> patrullasMomias = {{
-    {{-12.0f,   8.0f}, { 12.0f,   8.0f}, 2.6f, 12.0f},
-    {{-65.0f, -12.0f}, {-35.0f, -12.0f}, 2.3f,  7.0f},
-    {{ 43.0f, -28.0f}, { 72.0f, -28.0f}, 2.6f, 14.0f}
-}};
-
 enum class FaseMomia { Levantarse, Perseguir, Atacar, Reaccionar, Morir };
 struct EstadoMomia {
     glm::vec2 posicion = glm::vec2(0.0f);
@@ -297,8 +345,35 @@ struct EstadoMomia {
     FaseMomia fase = FaseMomia::Levantarse;
     float tiempoFase = 0.0f;
     bool golpeRegistrado = false;
+    int vida = VIDA_INICIAL_MOMIA;
 };
-std::array<EstadoMomia, 3> estadosMomias;
+std::array<EstadoMomia, 7> estadosMomias;
+enum class EstadoPartida { MenuPrincipal, Jugando, Transicion, Pausa, Victoria, Derrota };
+EstadoPartida estadoPartida = EstadoPartida::MenuPrincipal;
+EstadoPartida faseAntesDePausa = EstadoPartida::Jugando;
+int opcionMenu = 0;
+// Cuando se detiene el juego, congelamos tambien el reloj de los huesos.
+float relojAnimacionMariachi = 0.0f;
+glm::vec2 posicionInicialMariachi(0.0f,48.0f);
+int oleadaActual = 1;
+float esperaOleada = 0.0f;
+int enemigosVivos() {
+    int restantes = 0;
+    for (const auto& enemigo : estadosMomias)
+        if (enemigo.inicializada && enemigo.fase != FaseMomia::Morir) ++restantes;
+    return restantes;
+}
+void actualizarTituloPartida() {
+    if (!ventana) return;
+    std::string titulo = "Serenata de Ultratumba - Vida: " +
+        std::to_string(mariachi.vida) + "/100";
+    if (estadoPartida == EstadoPartida::MenuPrincipal) titulo += " - MENU PRINCIPAL";
+    else if (estadoPartida == EstadoPartida::Pausa) titulo += " - PAUSA";
+    else if (estadoPartida == EstadoPartida::Victoria) titulo += " - VICTORIA";
+    else if (estadoPartida == EstadoPartida::Derrota) titulo += " - DERROTA";
+    else titulo += " - Oleada " + std::to_string(oleadaActual) + "/3";
+    glfwSetWindowTitle(ventana, titulo.c_str());
+}
 
 void cambiarFaseMomia(EstadoMomia& estado, FaseMomia nueva) {
     estado.fase = nueva;
@@ -315,8 +390,40 @@ struct ObstaculoEscenario {
 };
 std::vector<ObstaculoEscenario> obstaculosEscenario;
 
+// Los SBB/OBB de movimiento permanecen en XZ. Para evitar que la camara
+// atraviese muros se usan OBB separadas con la ALTURA REAL del modelo.
+struct ObstaculoCamara {
+    AbstractModel::OBB caja;
+    bool esSepultura = false;
+};
+std::vector<ObstaculoCamara> obstaculosCamara;
+
+// Colision real de la barda: ocupacion de superficies verticales del OBJ.
+// Cuatro cajas derivadas del AABB completo no coinciden necesariamente con
+// los muros visibles (el porton y ornamentos pueden alterar sus extremos).
+constexpr float TAMANO_CELDA_BARDA = 1.5f;
+constexpr int RESOLUCION_BARDA = 202;
+struct CeldaBarda {
+    bool ocupada = false;
+    float minimoY = std::numeric_limits<float>::max();
+    float maximoY = -std::numeric_limits<float>::max();
+};
+std::vector<CeldaBarda> celdasBarda;
+bool colisionGeometriaBarda = false;
+
+
 // Distribucion de pasto generada en el arranque (un solo OBJ, muchas matrices).
 std::vector<InstanciaDecorativa> instanciasPasto;
+
+// HUD: dos sprites RGBA (marco y relleno) + texto bitmap dinamico de 5x7.
+GLuint hudTexturaFondo = 0;
+GLuint hudTexturaRelleno = 0;
+GLuint hudPrograma = 0;
+GLuint hudVAO = 0;
+GLuint hudVBO = 0;
+GLuint hudVAOTexto = 0;
+GLuint hudVBOTexto = 0;
+GLuint hudTexturaBlanca = 0;
 
 GLuint texturaSkybox = 0;
 GLuint blendmapID = 0;
@@ -351,11 +458,37 @@ void redimensionar(GLFWwindow*, int nuevoAncho, int nuevoAlto) {
     glViewport(0, 0, anchoActual, altoActual);
 }
 
-void inicializarEstadosMomias(); // R reinicia tambien las oleadas de prueba.
+void inicializarEstadosMomias();
+void reiniciarPartidaCompleta();
+void mostrarMenuPrincipal();
+void alternarPausa();
+void moverOpcionMenu(int movimiento);
+void confirmarOpcionMenu();
+void procesarMandoMenus();
+int cantidadOpcionesMenu();
 
 void teclado(GLFWwindow*, int tecla, int, int accion, int) {
     if (accion != GLFW_PRESS) return;
-    if (tecla == GLFW_KEY_ESCAPE) salir = true;
+    // Navegacion completa por teclado; no requiere R para volver a jugar.
+    if (tecla == GLFW_KEY_ESCAPE || tecla == GLFW_KEY_P) {
+        if (estadoPartida == EstadoPartida::Jugando ||
+            estadoPartida == EstadoPartida::Transicion ||
+            estadoPartida == EstadoPartida::Pausa) alternarPausa();
+        else if (estadoPartida == EstadoPartida::MenuPrincipal && tecla == GLFW_KEY_ESCAPE) salir = true;
+        else if (estadoPartida == EstadoPartida::Victoria ||
+                 estadoPartida == EstadoPartida::Derrota) mostrarMenuPrincipal();
+        return;
+    }
+    if (estadoPartida == EstadoPartida::MenuPrincipal ||
+        estadoPartida == EstadoPartida::Pausa ||
+        estadoPartida == EstadoPartida::Victoria ||
+        estadoPartida == EstadoPartida::Derrota) {
+        if (tecla == GLFW_KEY_UP || tecla == GLFW_KEY_W) moverOpcionMenu(-1);
+        else if (tecla == GLFW_KEY_DOWN || tecla == GLFW_KEY_S) moverOpcionMenu(1);
+        else if (tecla == GLFW_KEY_ENTER || tecla == GLFW_KEY_KP_ENTER ||
+                 tecla == GLFW_KEY_SPACE) confirmarOpcionMenu();
+        return;
+    }
     if (tecla == GLFW_KEY_F8) {
         mostrarLecturasMando = !mostrarLecturasMando;
         std::cout << "[Mando Xbox] Diagnostico de ejes: "
@@ -382,22 +515,17 @@ void teclado(GLFWwindow*, int tecla, int, int accion, int) {
         ajusteOrientacionMariachi = (ajusteOrientacionMariachi == 0.0f) ? 180.0f : 0.0f;
         std::cout << "[Mariachi] Correccion frontal: " << ajusteOrientacionMariachi << " grados\n";
     }
-    if (tecla == GLFW_KEY_R && mariachiCargado) {
-        mariachi.muerto = false;
-        mariachi.vida = 100;
-        mariachi.segundosDisparo = 0.0f;
-        mariachi.segundosMuerte = 0.0f;
-        mariachi.animacion = AnimacionMariachi::Idle;
-        inicializarEstadosMomias();
-        glfwSetWindowTitle(ventana, "Serenata de Ultratumba - Vida: 100/100");
-        std::cout << "[Juego] Mariachi con 100 HP y momias reiniciadas.\n";
-    }
+    // R queda como atajo de depuracion durante la partida; los menus son la ruta normal.
+    if (tecla == GLFW_KEY_R && mariachiCargado) reiniciarPartidaCompleta();
     if (tecla == GLFW_KEY_K && mariachiCargado && mariachiClipsCargados[3]) {
         mariachi.muerto = true;
         mariachi.vida = 0;
         mariachi.segundosMuerte = 0.0f;
         mariachi.animacion = AnimacionMariachi::Death;
-        std::cout << "[Mariachi] Prueba de animacion de muerte (K), R reinicia.\n";
+        estadoPartida = EstadoPartida::Derrota;
+        actualizarTituloPartida();
+        opcionMenu = 0;
+        std::cout << "[Mariachi] Prueba de muerte (K); menu de derrota disponible.\n";
     }
     if (tecla == GLFW_KEY_H) {
         mostrarMariachi = !mostrarMariachi;
@@ -441,7 +569,7 @@ void teclado(GLFWwindow*, int tecla, int, int accion, int) {
             }
         }
     }
-    // Ajustar la escala de las tres momias en vivo sin moverlas del terreno.
+    // Ajustar la escala de las momias en vivo sin moverlas del terreno.
     if (momiaCargada && tecla == GLFW_KEY_1) {
         escalaMomia *= FACTOR_AJUSTE_MOMIA;
         std::cout << "[Momia] Escala reducida: " << escalaMomia << '\n';
@@ -461,7 +589,7 @@ void ruedaRaton(GLFWwindow*, double, double desplazamiento) {
     if (camaraSeguimiento && mariachiCargado)
         distanciaCamaraJuego = glm::clamp(distanciaCamaraJuego -
                                           static_cast<float>(desplazamiento) * 3.5f,
-                                          24.0f, 75.0f);
+                                          DISTANCIA_CAMARA_MIN, DISTANCIA_CAMARA_MAX);
 }
 
 void raton(GLFWwindow*, double x, double y) {
@@ -531,12 +659,20 @@ void leerMandoXbox() {
     // El umbral tambien es seguro para controladores que reportan 0 en reposo.
     mandoXbox.gatilloDerecho =
         estado.axes[GLFW_GAMEPAD_AXIS_RIGHT_TRIGGER] > UMBRAL_GATILLO_DISPARO;
+    mandoXbox.gatilloIzquierdo =
+        estado.axes[GLFW_GAMEPAD_AXIS_LEFT_TRIGGER] > UMBRAL_GATILLO_APUNTAR;
     mandoXbox.botonVer = (estado.buttons[GLFW_GAMEPAD_BUTTON_BACK] == GLFW_PRESS);
+    mandoXbox.botonInicio = (estado.buttons[GLFW_GAMEPAD_BUTTON_START] == GLFW_PRESS);
+    mandoXbox.botonA = (estado.buttons[GLFW_GAMEPAD_BUTTON_A] == GLFW_PRESS);
+    mandoXbox.botonB = (estado.buttons[GLFW_GAMEPAD_BUTTON_B] == GLFW_PRESS);
+    mandoXbox.crucetaArriba = (estado.buttons[GLFW_GAMEPAD_BUTTON_DPAD_UP] == GLFW_PRESS);
+    mandoXbox.crucetaAbajo = (estado.buttons[GLFW_GAMEPAD_BUTTON_DPAD_DOWN] == GLFW_PRESS);
     mandoXbox.botonLB = (estado.buttons[GLFW_GAMEPAD_BUTTON_LEFT_BUMPER] == GLFW_PRESS);
     mandoXbox.botonRB = (estado.buttons[GLFW_GAMEPAD_BUTTON_RIGHT_BUMPER] == GLFW_PRESS);
 
     // Un cambio por pulsacion; no activar/desactivar C decenas de veces.
-    if (mandoXbox.botonVer && !botonVerAnterior) {
+    if (mandoXbox.botonVer && !botonVerAnterior &&
+        (estadoPartida == EstadoPartida::Jugando || estadoPartida == EstadoPartida::Transicion)) {
         mostrarColisionadores = !mostrarColisionadores;
         std::cout << "[Mando Xbox] Colisionadores: "
                   << (mostrarColisionadores ? "ON" : "OFF") << '\n';
@@ -551,7 +687,9 @@ void leerMandoXbox() {
                   << mandoXbox.stickIzquierdo.y << ") R=("
                   << mandoXbox.stickDerecho.x << ", "
                   << mandoXbox.stickDerecho.y << ") RT="
-                  << estado.axes[GLFW_GAMEPAD_AXIS_RIGHT_TRIGGER] << '\n';
+                  << estado.axes[GLFW_GAMEPAD_AXIS_RIGHT_TRIGGER]
+                  << " LT=" << estado.axes[GLFW_GAMEPAD_AXIS_LEFT_TRIGGER]
+                  << '\n';
     }
 }
 
@@ -589,6 +727,446 @@ GLuint cargarTextura2D(const std::string& ruta, bool esBlendmap = false) {
     return id;
 }
 
+
+
+// ================== HUD DE VIDA (OpenGL 3.3 Core) =====================
+// Sprite 2D simple: no depende de FreeType ni cambia los shaders 3D.
+// El relleno se recorta con UV y geometria: exactamente mariachi.vida/100.
+GLuint compilarShaderHUD(GLenum tipo, const char* codigo) {
+    const GLuint shader = glCreateShader(tipo);
+    glShaderSource(shader, 1, &codigo, nullptr);
+    glCompileShader(shader);
+    GLint correcto = GL_FALSE;
+    glGetShaderiv(shader, GL_COMPILE_STATUS, &correcto);
+    if (correcto != GL_TRUE) {
+        char registro[1024] = {};
+        glGetShaderInfoLog(shader, 1023, nullptr, registro);
+        std::cerr << "[HUD] Error compilando shader: " << registro << '\n';
+        glDeleteShader(shader);
+        return 0;
+    }
+    return shader;
+}
+
+bool inicializarHUD() {
+    hudTexturaFondo = cargarTextura2D("../Textures/HUD/vida_fondo_talaso.png");
+    hudTexturaRelleno = cargarTextura2D("../Textures/HUD/vida_relleno_talaso.png");
+    if (!hudTexturaFondo || !hudTexturaRelleno) {
+        std::cerr << "[HUD] Faltan las dos imagenes PNG dentro de Textures/HUD/.\n";
+        return false;
+    }
+    static const char* vertexShader = R"GLSL(#version 330 core
+layout(location=0) in vec2 aPos;
+layout(location=1) in vec2 aTex;
+out vec2 uv;
+void main() { gl_Position = vec4(aPos, 0.0, 1.0); uv = aTex; }
+)GLSL";
+    static const char* fragmentShader = R"GLSL(#version 330 core
+in vec2 uv;
+out vec4 fragColor;
+uniform sampler2D imagen;
+uniform vec4 tinte;
+void main() { fragColor = texture(imagen, uv) * tinte; }
+)GLSL";
+    const GLuint vert = compilarShaderHUD(GL_VERTEX_SHADER, vertexShader);
+    const GLuint frag = compilarShaderHUD(GL_FRAGMENT_SHADER, fragmentShader);
+    if (!vert || !frag) {
+        if (vert) glDeleteShader(vert);
+        if (frag) glDeleteShader(frag);
+        return false;
+    }
+    hudPrograma = glCreateProgram();
+    glAttachShader(hudPrograma, vert);
+    glAttachShader(hudPrograma, frag);
+    glLinkProgram(hudPrograma);
+    glDeleteShader(vert);
+    glDeleteShader(frag);
+    GLint enlazado = GL_FALSE;
+    glGetProgramiv(hudPrograma, GL_LINK_STATUS, &enlazado);
+    if (enlazado != GL_TRUE) {
+        char registro[1024] = {};
+        glGetProgramInfoLog(hudPrograma, 1023, nullptr, registro);
+        std::cerr << "[HUD] Error enlazando programa: " << registro << '\n';
+        glDeleteProgram(hudPrograma);
+        hudPrograma = 0;
+        return false;
+    }
+    glGenVertexArrays(1, &hudVAO);
+    glGenBuffers(1, &hudVBO);
+    glBindVertexArray(hudVAO);
+    glBindBuffer(GL_ARRAY_BUFFER, hudVBO);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(float)*24, nullptr, GL_DYNAMIC_DRAW);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(float)*4, nullptr);
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(float)*4,
+                          reinterpret_cast<void*>(sizeof(float)*2));
+    glBindVertexArray(0);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+
+    // Segundo buffer para texto bitmap 5x7: ninguna imagen/fuente externa.
+    glGenVertexArrays(1, &hudVAOTexto);
+    glGenBuffers(1, &hudVBOTexto);
+    glBindVertexArray(hudVAOTexto);
+    glBindBuffer(GL_ARRAY_BUFFER, hudVBOTexto);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(float) * 24, nullptr, GL_DYNAMIC_DRAW);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(float)*4, nullptr);
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(float)*4,
+                          reinterpret_cast<void*>(sizeof(float)*2));
+    glBindVertexArray(0);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    // Una textura blanca de un pixel, coloreada por el shader del HUD.
+    glGenTextures(1, &hudTexturaBlanca);
+    glBindTexture(GL_TEXTURE_2D, hudTexturaBlanca);
+    const unsigned char pixel[4] = {255, 255, 255, 255};
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glUseProgram(hudPrograma);
+    glUniform1i(glGetUniformLocation(hudPrograma, "imagen"), 0);
+    glUniform4f(glGetUniformLocation(hudPrograma, "tinte"), 1, 1, 1, 1);
+    glUseProgram(0);
+    return true;
+}
+
+void dibujarSpriteHUD(GLuint textura, float x, float y, float ancho, float alto,
+                      float pantallaAncho, float pantallaAlto,
+                      bool voltearVerticalmente = false) {
+    // Coordenadas de pantalla con origen en la esquina inferior izquierda.
+    const float izquierda = 2.0f * x / pantallaAncho - 1.0f;
+    const float derecha   = 2.0f * (x + ancho) / pantallaAncho - 1.0f;
+    const float abajo     = 2.0f * y / pantallaAlto - 1.0f;
+    const float arriba    = 2.0f * (y + alto) / pantallaAlto - 1.0f;
+
+    // Las imagenes HUD se cargan desde PNG en orientacion superior->inferior.
+    // Invertir V en el sprite hace que la calavera y la cruz queden arriba.
+    const float vAbajo = voltearVerticalmente ? 1.0f : 0.0f;
+    const float vArriba = voltearVerticalmente ? 0.0f : 1.0f;
+    const float vertices[24] = {
+        izquierda, abajo,   0.0f, vAbajo,
+        derecha,   abajo,   1.0f, vAbajo,
+        derecha,   arriba,  1.0f, vArriba,
+        izquierda, abajo,   0.0f, vAbajo,
+        derecha,   arriba,  1.0f, vArriba,
+        izquierda, arriba,  0.0f, vArriba
+    };
+    glBindTexture(GL_TEXTURE_2D, textura);
+    glBindBuffer(GL_ARRAY_BUFFER, hudVBO);
+    glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(vertices), vertices);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+}
+
+// El relleno se recorta por la geometria del quad y las UV: sin glScissor,
+// manteniendo el lado IZQUIERDO fijo y el porcentaje de vida exacto.
+void dibujarSpriteVidaRecortado(GLuint textura, float x, float y,
+                               float ancho, float alto, float porcentaje,
+                               float pantallaAncho, float pantallaAlto) {
+    if (porcentaje <= 0.0f) return;
+    porcentaje = glm::clamp(porcentaje, 0.0f, 1.0f);
+    const float xDerecha = x + ancho * porcentaje;
+    const float izquierda = 2.0f*x/pantallaAncho-1.0f;
+    const float derecha = 2.0f*xDerecha/pantallaAncho-1.0f;
+    const float abajo = 2.0f*y/pantallaAlto-1.0f;
+    const float arriba = 2.0f*(y+alto)/pantallaAlto-1.0f;
+    const float datos[24] = {
+        izquierda, abajo, 0,1, derecha, abajo, porcentaje,1,
+        derecha, arriba, porcentaje,0, izquierda, abajo,0,1,
+        derecha, arriba,porcentaje,0, izquierda,arriba,0,0
+    };
+    glBindTexture(GL_TEXTURE_2D, textura);
+    glBindBuffer(GL_ARRAY_BUFFER, hudVBO);
+    glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(datos), datos);
+    glDrawArrays(GL_TRIANGLES,0,6);
+}
+
+// Glifos bitmap 5x7 generados por geometria: text-rendering sin dependencias nuevas.
+std::array<std::uint8_t, 7> glifoTextoHUD(char letra) {
+    switch (letra) {
+        case 'A': return {{0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001}};
+        case 'B': return {{0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110}};
+        case 'C': return {{0b01111, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b01111}};
+        case 'D': return {{0b11110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11110}};
+        case 'E': return {{0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111}};
+        case 'F': return {{0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000}};
+        case 'G': return {{0b01111, 0b10000, 0b10000, 0b10111, 0b10001, 0b10001, 0b01111}};
+        case 'H': return {{0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001}};
+        case 'I': return {{0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b11111}};
+        case 'J': return {{0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100}};
+        case 'K': return {{0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001}};
+        case 'L': return {{0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111}};
+        case 'M': return {{0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001}};
+        case 'N': return {{0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001}};
+        case 'O': return {{0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110}};
+        case 'P': return {{0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000}};
+        case 'Q': return {{0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101}};
+        case 'R': return {{0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001}};
+        case 'S': return {{0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110}};
+        case 'T': return {{0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100}};
+        case 'U': return {{0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110}};
+        case 'V': return {{0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100}};
+        case 'W': return {{0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b10101, 0b01010}};
+        case 'X': return {{0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001}};
+        case 'Y': return {{0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100}};
+        case 'Z': return {{0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111}};
+        case '0': return {{0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110}};
+        case '1': return {{0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110}};
+        case '2': return {{0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b01000, 0b11111}};
+        case '3': return {{0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110}};
+        case '4': return {{0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010}};
+        case '5': return {{0b11111, 0b10000, 0b10000, 0b11110, 0b00001, 0b00001, 0b11110}};
+        case '6': return {{0b01110, 0b10000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110}};
+        case '7': return {{0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000}};
+        case '8': return {{0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110}};
+        case '9': return {{0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00001, 0b01110}};
+        case ':': return {{0b00000, 0b00100, 0b00100, 0b00000, 0b00100, 0b00100, 0b00000}};
+        case '/': return {{0b00001, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b10000}};
+        case '-': return {{0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000}};
+        case ' ': return {{0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000}};
+        default: return {{0,0,0,0,0,0,0}};
+    }
+}
+
+void dibujarTextoHUD(const std::string& cadena, float x, float y,
+                     float escala, float pantallaAncho, float pantallaAlto,
+                     const glm::vec4& color) {
+    if (!hudVAOTexto || !hudVBOTexto || !hudTexturaBlanca) return;
+    std::vector<float> datos;
+    datos.reserve(cadena.size() * 7 * 5 * 6 * 4);
+    for (size_t i=0; i<cadena.size(); ++i) {
+        const auto glifo = glifoTextoHUD(cadena[i]);
+        for (int fila=0; fila<7; ++fila) {
+            for (int col=0; col<5; ++col) {
+                if ((glifo[fila] & (1U << (4-col))) == 0) continue;
+                const float px = x + (static_cast<float>(i)*6.0f+col)*escala;
+                const float py = y + static_cast<float>(6-fila)*escala;
+                const float x0=2.0f*px/pantallaAncho-1.0f;
+                const float y0=2.0f*py/pantallaAlto-1.0f;
+                const float x1=2.0f*(px+escala)/pantallaAncho-1.0f;
+                const float y1=2.0f*(py+escala)/pantallaAlto-1.0f;
+                const float cuadro[24] = {x0,y0,0,0, x1,y0,1,0,
+                    x1,y1,1,1, x0,y0,0,0, x1,y1,1,1, x0,y1,0,1};
+                datos.insert(datos.end(),cuadro,cuadro+24);
+            }
+        }
+    }
+    if (datos.empty()) return;
+    glUniform4f(glGetUniformLocation(hudPrograma,"tinte"),
+                color.r,color.g,color.b,color.a);
+    glBindTexture(GL_TEXTURE_2D, hudTexturaBlanca);
+    glBindVertexArray(hudVAOTexto);
+    glBindBuffer(GL_ARRAY_BUFFER, hudVBOTexto);
+    glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(datos.size()*sizeof(float)),
+                 datos.data(), GL_DYNAMIC_DRAW);
+    glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(datos.size()/4));
+    glBindVertexArray(hudVAO);
+    glUniform4f(glGetUniformLocation(hudPrograma,"tinte"),1,1,1,1);
+}
+
+void dibujarRectanguloHUD(float x, float y, float ancho, float alto,
+                          float pantallaAncho, float pantallaAlto,
+                          const glm::vec4& color) {
+    glUniform4f(glGetUniformLocation(hudPrograma,"tinte"),
+                color.r,color.g,color.b,color.a);
+    dibujarSpriteHUD(hudTexturaBlanca,x,y,ancho,alto,pantallaAncho,pantallaAlto);
+    glUniform4f(glGetUniformLocation(hudPrograma,"tinte"),1,1,1,1);
+}
+
+void dibujarHUDVida() {
+    if (!hudPrograma || !hudTexturaFondo || !hudTexturaRelleno || !hudVAO) return;
+    if (!mariachiCargado || anchoActual<=0 || altoActual<=0) return;
+    GLint viewport[4] = {};
+    glGetIntegerv(GL_VIEWPORT, viewport);
+    const float pantallaAncho = static_cast<float>(viewport[2]);
+    const float pantallaAlto = static_cast<float>(viewport[3]);
+    if (pantallaAncho<=0 || pantallaAlto<=0) return;
+
+    // Aspecto original del marco 2172 x 537. 30% del ancho en 1280px.
+    const float factor = pantallaAncho/static_cast<float>(anchoActual);
+    const float anchoMarco = glm::clamp(pantallaAncho*0.30f, 235.0f*factor, 425.0f*factor);
+    const float altoMarco = anchoMarco * (537.0f/2172.0f);
+    const float xMarco = 20.0f*factor;
+    const float yMarco = 20.0f*factor;
+
+    const GLboolean profundidad = glIsEnabled(GL_DEPTH_TEST);
+    const GLboolean recorte = glIsEnabled(GL_SCISSOR_TEST);
+    const GLboolean culling = glIsEnabled(GL_CULL_FACE);
+    const GLboolean mezcla = glIsEnabled(GL_BLEND);
+    GLboolean profundidadEscribible = GL_TRUE;
+    glGetBooleanv(GL_DEPTH_WRITEMASK, &profundidadEscribible);
+    GLint programaPrevio = 0, vaoPrevio = 0, texturaPrevia = 0, bufferPrevio=0, texturaActiva=0;
+    glGetIntegerv(GL_CURRENT_PROGRAM, &programaPrevio);
+    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vaoPrevio);
+    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &bufferPrevio);
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &texturaActiva);
+    glActiveTexture(GL_TEXTURE0);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &texturaPrevia);
+    glDisable(GL_DEPTH_TEST);
+    glDepthMask(GL_FALSE);
+    glDisable(GL_CULL_FACE);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glDisable(GL_SCISSOR_TEST);
+    glActiveTexture(GL_TEXTURE0);
+    glUseProgram(hudPrograma);
+    glUniform4f(glGetUniformLocation(hudPrograma,"tinte"),1,1,1,1);
+    glBindVertexArray(hudVAO);
+
+    if (estadoPartida != EstadoPartida::MenuPrincipal) {
+    // Marco fijo, en la orientacion correcta (calavera y cruz hacia arriba).
+    dibujarSpriteHUD(hudTexturaFondo, xMarco, yMarco,
+                     anchoMarco, altoMarco, pantallaAncho, pantallaAlto, true);
+
+    // Hueco interior medido sobre vida_fondo_talaso.png (2172x537).
+    // Coordenadas relativas al MARCO, no a la pantalla. No invade ornamentos.
+    const float xRelleno = xMarco + anchoMarco * 0.158f;
+    const float yRelleno = yMarco + altoMarco * 0.276f;
+    const float anchoRelleno = anchoMarco * 0.752f;
+    const float altoRelleno = altoMarco * 0.248f;
+    const float proporcionVida = glm::clamp(static_cast<float>(mariachi.vida)/100.0f,
+                                             0.0f, 1.0f);
+    dibujarSpriteVidaRecortado(hudTexturaRelleno, xRelleno, yRelleno,
+                               anchoRelleno, altoRelleno, proporcionVida,
+                               pantallaAncho, pantallaAlto);
+
+    // Lectura numerica: debe coincidir EXACTAMENTE con la misma vida del HUD.
+    const float tamanoFuente = std::max(1.5f, pantallaAncho/640.0f);
+    dibujarTextoHUD("VIDA " + std::to_string(mariachi.vida) + "/100",
+                   xMarco + anchoMarco*0.09f, yMarco + altoMarco + 8.0f*factor,
+                   tamanoFuente,pantallaAncho,pantallaAlto,glm::vec4(1.0f,0.92f,0.84f,1.0f));
+
+    // Informacion de oleadas, independiente del arte de la barra de vida.
+    const float anchoEtiqueta = 210.0f*factor;
+    const float xEtiqueta = pantallaAncho - anchoEtiqueta - 25.0f*factor;
+    dibujarRectanguloHUD(xEtiqueta-12.0f*factor,pantallaAlto-98.0f*factor,
+                        anchoEtiqueta+18.0f*factor,75.0f*factor,
+                        pantallaAncho,pantallaAlto,glm::vec4(0.055f,0.04f,0.06f,0.68f));
+    dibujarTextoHUD("OLEADA " + std::to_string(oleadaActual) + "/3",
+                   xEtiqueta,pantallaAlto-54.0f*factor,tamanoFuente*1.15f,
+                   pantallaAncho,pantallaAlto,glm::vec4(1.0f,0.87f,0.62f,1.0f));
+    dibujarTextoHUD("ENEMIGOS " + std::to_string(enemigosVivos()),
+                   xEtiqueta,pantallaAlto-84.0f*factor,tamanoFuente,
+                   pantallaAncho,pantallaAlto,glm::vec4(1.0f,0.96f,0.9f,1.0f));
+
+    if (estadoPartida == EstadoPartida::Transicion) {
+        dibujarTextoHUD(oleadaActual < 3 ? "SIGUIENTE OLEADA" : "OLEADAS COMPLETADAS",
+            pantallaAncho*0.37f,pantallaAlto*0.70f,tamanoFuente*1.4f,
+            pantallaAncho,pantallaAlto,glm::vec4(1,0.9f,0.6f,1));
+    }
+
+    } // HUD de partida: oculto en menu principal.
+
+    // Mira simple tipo "+". Solo aparece mientras se mantiene LT o clic derecho.
+    // Se dibuja al final del HUD, por encima de todos los demas elementos.
+    if (apuntando && camaraSeguimiento && !mariachi.muerto &&
+        (estadoPartida == EstadoPartida::Jugando ||
+         estadoPartida == EstadoPartida::Transicion)) {
+        const float cx = pantallaAncho * 0.5f;
+        const float cy = pantallaAlto * 0.5f;
+        const float s = glm::clamp(pantallaAlto / 720.0f, 0.7f, 1.6f);
+        // Contorno oscuro para contraste contra cielo y lapidas claras.
+        dibujarRectanguloHUD(cx - 13.0f*s, cy - 2.0f*s, 26.0f*s, 4.0f*s,
+            pantallaAncho, pantallaAlto, glm::vec4(0.03f,0.025f,0.025f,0.9f));
+        dibujarRectanguloHUD(cx - 2.0f*s, cy - 13.0f*s, 4.0f*s, 26.0f*s,
+            pantallaAncho, pantallaAlto, glm::vec4(0.03f,0.025f,0.025f,0.9f));
+        // Trazo interior crema, acorde con el HUD Talaso.
+        dibujarRectanguloHUD(cx - 10.0f*s, cy - 1.0f*s, 20.0f*s, 2.0f*s,
+            pantallaAncho, pantallaAlto, glm::vec4(0.98f,0.92f,0.79f,1.0f));
+        dibujarRectanguloHUD(cx - 1.0f*s, cy - 10.0f*s, 2.0f*s, 20.0f*s,
+            pantallaAncho, pantallaAlto, glm::vec4(0.98f,0.92f,0.79f,1.0f));
+    }
+
+    // Menus por texto (sin sprites): capa oscura, titulo, opciones seleccionables.
+    if (estadoPartida == EstadoPartida::MenuPrincipal ||
+        estadoPartida == EstadoPartida::Pausa ||
+        estadoPartida == EstadoPartida::Victoria ||
+        estadoPartida == EstadoPartida::Derrota) {
+        const float u = glm::clamp(pantallaAlto / 720.0f, 0.7f, 1.65f);
+        const float texto = glm::clamp(3.4f*u, 2.0f, 5.5f);
+        const float tituloTamano = texto*1.85f;
+        const float centroX = pantallaAncho*0.5f;
+        const float centroY = pantallaAlto*0.5f;
+        const float panelAncho = std::min(790.0f*u,pantallaAncho*0.90f);
+        const float panelAlto = 405.0f*u;
+        dibujarRectanguloHUD(0,0,pantallaAncho,pantallaAlto,
+                pantallaAncho,pantallaAlto,glm::vec4(0.012f,0.010f,0.017f,0.68f));
+        dibujarRectanguloHUD(centroX-panelAncho/2,centroY-panelAlto/2,
+                panelAncho,panelAlto,pantallaAncho,pantallaAlto,
+                glm::vec4(0.085f,0.055f,0.060f,0.91f));
+        dibujarRectanguloHUD(centroX-panelAncho/2,centroY+panelAlto/2-7*u,
+                panelAncho,7*u,pantallaAncho,pantallaAlto,
+                glm::vec4(0.83f,0.53f,0.23f,1));
+
+        std::string tituloMenu;
+        std::array<std::string,3> opciones = {{"","",""}};
+        int total = cantidadOpcionesMenu();
+        switch (estadoPartida) {
+            case EstadoPartida::MenuPrincipal:
+                tituloMenu = "SERENATA DE ULTRATUMBA";
+                opciones = {{"INICIAR PARTIDA","SALIR",""}};
+                break;
+            case EstadoPartida::Pausa:
+                tituloMenu = "PAUSA";
+                opciones = {{"CONTINUAR","REINICIAR PARTIDA","MENU PRINCIPAL"}};
+                break;
+            case EstadoPartida::Victoria:
+                tituloMenu = "VICTORIA";
+                opciones = {{"JUGAR DE NUEVO","MENU PRINCIPAL",""}};
+                break;
+            case EstadoPartida::Derrota:
+                tituloMenu = "DERROTA";
+                opciones = {{"REINTENTAR","MENU PRINCIPAL",""}};
+                break;
+            default: break;
+        }
+        const auto textoCentrado = [&](const std::string& cadena,float y,
+                                       float tamano,const glm::vec4& color) {
+            const float anchoTexto = static_cast<float>(cadena.size())*6.0f*tamano;
+            dibujarTextoHUD(cadena,centroX-anchoTexto*0.5f,y,tamano,
+                           pantallaAncho,pantallaAlto,color);
+        };
+        const glm::vec4 crema(0.98f,0.90f,0.75f,1.0f);
+        const float tamanoTituloAjustado = std::min(tituloTamano,
+            panelAncho*0.87f / std::max(6.0f,static_cast<float>(tituloMenu.size())*6.0f));
+        textoCentrado(tituloMenu,centroY+panelAlto*0.27f,tamanoTituloAjustado,
+            estadoPartida == EstadoPartida::Derrota ?
+                glm::vec4(0.93f,0.36f,0.33f,1) : crema);
+        // Texto de ambiente, compatible con todos los glifos 5x7.
+        textoCentrado("SELECCIONA UNA OPCION",centroY+panelAlto*0.13f,
+                texto*0.65f,glm::vec4(0.75f,0.72f,0.68f,1));
+        for (int i=0;i<total;++i) {
+            const float y = centroY+panelAlto*0.00f-i*73.0f*u;
+            const bool seleccionado = (i == opcionMenu);
+            if (seleccionado) {
+                dibujarRectanguloHUD(centroX-panelAncho*0.38f,y-11*u,
+                    panelAncho*0.76f,46*u,pantallaAncho,pantallaAlto,
+                    glm::vec4(0.34f,0.16f,0.10f,0.96f));
+                dibujarRectanguloHUD(centroX-panelAncho*0.38f,y-11*u,
+                    6*u,46*u,pantallaAncho,pantallaAlto,
+                    glm::vec4(0.96f,0.73f,0.35f,1));
+            }
+            textoCentrado(opciones[i],y,texto,
+                seleccionado ? crema : glm::vec4(0.69f,0.66f,0.62f,1));
+        }
+        textoCentrado(estadoPartida == EstadoPartida::Pausa ?
+            "START O B  VOLVER" : "STICK O FLECHAS  A O ENTER",
+            centroY-panelAlto*0.43f,
+            texto*0.63f,glm::vec4(0.82f,0.77f,0.67f,1));
+    }
+
+    glBindVertexArray(static_cast<GLuint>(vaoPrevio));
+    glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(bufferPrevio));
+    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(texturaPrevia));
+    glActiveTexture(static_cast<GLenum>(texturaActiva));
+    glUseProgram(static_cast<GLuint>(programaPrevio));
+    glDepthMask(profundidadEscribible);
+    if (profundidad) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
+    if (culling) glEnable(GL_CULL_FACE); else glDisable(GL_CULL_FACE);
+    if (!mezcla) glDisable(GL_BLEND);
+    if (recorte) glEnable(GL_SCISSOR_TEST);
+}
 
 // Aleatorio determinista: mantiene estable la distribucion en cada ejecucion.
 float variacionEstable(std::uint32_t valor) {
@@ -796,6 +1374,9 @@ bool inicializar() {
         std::cerr << "Faltan archivos del blendmap o texturas en ../Textures/.\n";
     }
 
+    // Assets elegidos del HUD; cargarlos una sola vez.
+    inicializarHUD();
+
     // Modelo del cementerio: si aun no lo copiamos, la escena abre sin el.
     std::ifstream archivoBarda(RUTA_BARDA, std::ios::binary);
     if (archivoBarda.good()) {
@@ -823,6 +1404,22 @@ bool inicializar() {
         decoracionCargada[i] = !modelosDecoracion[i].getMeshes().empty();
         if (!decoracionCargada[i])
             std::cerr << "Error al importar modelo: " << ruta << '\n';
+    }
+
+    // La bala original mide apenas 0.015 unidades sobre X y esta fuera
+    // del origen: su matriz se centra y se escala al dibujar cada particula.
+    std::ifstream archivoBala(RUTA_BALA, std::ios::binary);
+    if (archivoBala.good()) {
+        archivoBala.close();
+        modeloBala.loadModel(RUTA_BALA);
+        modeloBala.setShader(&shaderIluminacion);
+        balaCargada = !modeloBala.getMeshes().empty();
+        std::cout << "[Proyectiles] Bala "
+                  << (balaCargada ? "cargada" : "ERROR al importar") << ": "
+                  << RUTA_BALA << '\n';
+    } else {
+        std::cerr << "[Proyectiles] No existe " << RUTA_BALA
+                  << "; coloca bala.obj, bala.mtl y la textura JPG en models/Mariachi/.\n";
     }
 
     // Importa una sola vez el FBX riggeado con su clip Walking.
@@ -862,7 +1459,7 @@ bool inicializar() {
                       << "; escala del nodo FBX: " << factorNodo
                       << "; escala final OpenGL: " << escalaMomia
                       << "; objetivo " << ALTURA_OBJETIVO_MOMIA
-                      << " unidades; 3 patrullas activas.\n";
+                      << " unidades; sistema de oleadas 3/5/7.\n";
         } else {
             std::cerr << "[Momia] Assimp no pudo generar mallas del FBX.\n";
         }
@@ -908,18 +1505,27 @@ bool inicializar() {
         }
     }
 
+    posicionInicialMariachi = mariachi.posicion;
+    // Iniciamos en un menu de texto; la primera oleada queda lista pero congelada.
+    estadoPartida = EstadoPartida::MenuPrincipal;
+    opcionMenu = 0;
+    actualizarTituloPartida();
+
     // Genera automaticamente pasto fuera de la zona roja del blendmap.
     generarPastoDesdeBlendmap();
 
     // Camara de inspeccion temporal. Mira hacia el interior del cementerio.
     camara->setPosition(glm::vec3(0.0f, terreno.getHeightTerrain(0.0f, 25.0f) + 6.0f, 25.0f));
-    std::cout << "[Mando Xbox] Stick izq: caminar; stick der: camara; RT: disparar; "
+    std::cout << "[Mando Xbox] Stick izq: caminar; stick der: camara; LT: apuntar; RT: disparar balas; "
                  "LB/RB: zoom; View/Back: colisionadores; F8: leer ejes. "
                  "Teclado y raton siguen disponibles.\n";
+    std::cout << "[Balas] Espacio/RT dispara un proyectil visible: "
+                 << VIDA_INICIAL_MOMIA << " impactos por momia.\n";
     std::cout << "[IA] Las momias se levantan, persiguen, golpean y descuentan "
-                 << DANO_PUNETAZO << " HP por golpe. B=Hit, N=Dying, R=reinicio.\n";
+                 << DANO_PUNETAZO << " HP por golpe. B=Hit manual, N=Dying manual, R=reinicio.\n";
+    std::cout << "[Oleadas] Tres rondas: 3, 5 y 7 momias. R reinicia desde la primera.\n";
     std::cout << "Controles: WASD (mariachi), clic izquierdo+arrastrar (camara), "
-                 "F (camara libre/tercera persona), ESPACIO (disparo animado de prueba), "
+                 "F (camara libre/tercera persona), ESPACIO (disparo con bala), "
                  "K (muerte de prueba), R (reiniciar), H (ocultar mariachi), "
                  "7/8/9 (escala mariachi), rueda (zoom), J (invertir frente), G (lapidas), "
                  "V (pasto 3D), M (momias), 1 (menos tamano momias), "
@@ -1062,8 +1668,135 @@ AbstractModel::OBB cajaMuro(float centroX, float centroZ, float mitadX, float mi
     return caja;
 }
 
+// Leemos los vertices y las caras reales del OBJ (una sola vez al iniciar).
+// Con las caras casi verticales creamos una cuadricula de colision. Se
+// evita que elementos como el porton desplacen artificialmente 4 cajas
+// de perimetro hacia posiciones donde no existe un muro.
+int indiceCeldaBarda(int x, int z) {
+    if (x < 0 || z < 0 || x >= RESOLUCION_BARDA || z >= RESOLUCION_BARDA)
+        return -1;
+    return z * RESOLUCION_BARDA + x;
+}
+int coordenadaCeldaBarda(float x) {
+    return static_cast<int>(std::floor((x + TAMANO_TERRENO * 0.5f) / TAMANO_CELDA_BARDA));
+}
+void marcarCeldaBarda(float x, float z, float minimoY, float maximoY) {
+    const int ix = coordenadaCeldaBarda(x);
+    const int iz = coordenadaCeldaBarda(z);
+    const int i = indiceCeldaBarda(ix, iz);
+    if (i < 0) return;
+    auto& celda = celdasBarda[i];
+    celda.ocupada = true;
+    celda.minimoY = std::min(celda.minimoY, minimoY);
+    celda.maximoY = std::max(celda.maximoY, maximoY);
+}
+void marcarAristaVertical(const glm::vec3& a, const glm::vec3& b,
+                          float minimoY, float maximoY) {
+    const glm::vec2 ini(a.x, a.z), fin(b.x, b.z);
+    const float distancia = glm::distance(ini, fin);
+    const int muestras = std::max(1, static_cast<int>(std::ceil(distancia / 0.45f)));
+    for (int i = 0; i <= muestras; ++i) {
+        const glm::vec2 p = glm::mix(ini, fin, static_cast<float>(i) / muestras);
+        marcarCeldaBarda(p.x, p.y, minimoY, maximoY);
+    }
+}
+void marcarTrianguloBarda(const glm::vec3& a, const glm::vec3& b,
+                          const glm::vec3& c, int& carasVerticales) {
+    const glm::vec3 normal = glm::cross(b - a, c - a);
+    const float normalLongitud = glm::length(normal);
+    if (normalLongitud < 1e-6f ||
+        std::abs(normal.y) / normalLongitud > 0.72f) return;
+    const float minimoY = std::min(a.y, std::min(b.y, c.y));
+    const float maximoY = std::max(a.y, std::max(b.y, c.y));
+    // Excluir pisos planos y bordes decorativos casi horizontales.
+    if (maximoY - minimoY < 0.55f) return;
+    ++carasVerticales;
+    marcarAristaVertical(a, b, minimoY, maximoY);
+    marcarAristaVertical(b, c, minimoY, maximoY);
+    marcarAristaVertical(c, a, minimoY, maximoY);
+}
+
+void construirMapaGeometricoBarda() {
+    colisionGeometriaBarda = false;
+    celdasBarda.assign(RESOLUCION_BARDA * RESOLUCION_BARDA, CeldaBarda{});
+    std::ifstream archivo(RUTA_BARDA);
+    if (!archivo) {
+        std::cerr << "[Barda] No se pudo leer el OBJ para colisiones.\n";
+        return;
+    }
+    std::vector<glm::vec3> vertices;
+    std::string linea;
+    int carasVerticales = 0;
+    const float baseY = terreno.getHeightTerrain(0.0f, 0.0f);
+    while (std::getline(archivo, linea)) {
+        if (linea.empty() || linea[0] == '#') continue;
+        std::istringstream lector(linea);
+        std::string tipo;
+        lector >> tipo;
+        if (tipo == "v") {
+            glm::vec3 v(0.0f);
+            if (lector >> v.x >> v.y >> v.z)
+                vertices.emplace_back(v.x * 0.92f, baseY + v.y * 0.85f,
+                                      v.z * 0.92f);
+        } else if (tipo == "f") {
+            std::vector<int> indices;
+            std::string token;
+            while (lector >> token) {
+                const std::size_t fin = token.find('/');
+                const std::string valor = token.substr(0, fin);
+                const long num = std::strtol(valor.c_str(), nullptr, 10);
+                const long indice = num > 0 ? num - 1 :
+                                    num < 0 ? static_cast<long>(vertices.size()) + num : -1;
+                if (indice >= 0 && indice < static_cast<long>(vertices.size()))
+                    indices.push_back(static_cast<int>(indice));
+            }
+            for (std::size_t i = 1; i + 1 < indices.size(); ++i)
+                marcarTrianguloBarda(vertices[indices[0]], vertices[indices[i]],
+                    vertices[indices[i + 1]], carasVerticales);
+        }
+    }
+    int ocupadas = 0;
+    for (const auto& celda : celdasBarda)
+        if (celda.ocupada) ++ocupadas;
+    colisionGeometriaBarda = ocupadas >= 45;
+    std::cout << "[Barda] Geometria: " << carasVerticales
+              << " caras verticales, " << ocupadas
+              << " celdas con colision; "
+              << (colisionGeometriaBarda ? "ACTIVA" : "FALLBACK a OBB") << "\n";
+}
+
+// Prueba circulo contra celdas de pared (para personajes y proyectiles).
+// Si 'altura' esta definida, limita la prueba a la altura real del muro
+// (camara). En XZ se utiliza el mismo colisionador para el mariachi y momias.
+bool chocaConGeometriaBarda(const glm::vec2& punto, float radio,
+                            const float* altura = nullptr) {
+    if (!colisionGeometriaBarda) return false;
+    const int desdeX = std::max(0, coordenadaCeldaBarda(punto.x - radio) - 1);
+    const int hastaX = std::min(RESOLUCION_BARDA - 1,
+                                coordenadaCeldaBarda(punto.x + radio) + 1);
+    const int desdeZ = std::max(0, coordenadaCeldaBarda(punto.y - radio) - 1);
+    const int hastaZ = std::min(RESOLUCION_BARDA - 1,
+                                coordenadaCeldaBarda(punto.y + radio) + 1);
+    for (int z = desdeZ; z <= hastaZ; ++z) {
+        for (int x = desdeX; x <= hastaX; ++x) {
+            const CeldaBarda& celda = celdasBarda[z * RESOLUCION_BARDA + x];
+            if (!celda.ocupada) continue;
+            if (altura && (*altura < celda.minimoY - 1.5f ||
+                           *altura > celda.maximoY + 1.5f)) continue;
+            const float minX = x * TAMANO_CELDA_BARDA - TAMANO_TERRENO * 0.5f;
+            const float minZ = z * TAMANO_CELDA_BARDA - TAMANO_TERRENO * 0.5f;
+            const float px = glm::clamp(punto.x, minX, minX + TAMANO_CELDA_BARDA);
+            const float pz = glm::clamp(punto.y, minZ, minZ + TAMANO_CELDA_BARDA);
+            const glm::vec2 delta = punto - glm::vec2(px, pz);
+            if (glm::dot(delta, delta) <= radio * radio) return true;
+        }
+    }
+    return false;
+}
+
 void construirColisionadoresEscenario() {
     obstaculosEscenario.clear();
+    if (bardaCargada) construirMapaGeometricoBarda();
     if (bardaCargada) {
         // El modelo se dibuja con escala (0.92, 0.85, 0.92), sin rotar.
         // Su AABB global define los cuatro limites externos. NO usamos una
@@ -1105,8 +1838,49 @@ void construirColisionadoresEscenario() {
         obstaculosEscenario.push_back({"Sepultura " + std::to_string(i + 1),
                                       crearCajaSepultura(sepultura), true});
     }
+    // Volumenes de camara: COPIAS de los obstaculos, con su altura visual real.
+    // No se alteran las OBB que bloquean el desplazamiento del mariachi/momias.
+    obstaculosCamara.clear();
+    if (bardaCargada && obstaculosEscenario.size() >= 4) {
+        const auto& aabb = barda.getAAbb();
+        const float suelo = terreno.getHeightTerrain(0.0f, 0.0f);
+        float yMin = suelo + std::min(aabb.mins.y, aabb.maxs.y) * 0.85f;
+        float yMax = suelo + std::max(aabb.mins.y, aabb.maxs.y) * 0.85f;
+        if (!std::isfinite(yMin) || !std::isfinite(yMax) ||
+            yMax - yMin < 3.0f || yMax - yMin > 250.0f) {
+            yMin = suelo;
+            yMax = suelo + 30.0f;
+        }
+        for (size_t i = 0; i < 4; ++i) {
+            AbstractModel::OBB muro = obstaculosEscenario[i].caja;
+            muro.c.y = (yMin + yMax) * 0.5f;
+            muro.e.y = (yMax - yMin) * 0.5f;
+            obstaculosCamara.push_back({muro, false});
+        }
+    }
+    for (size_t i = 0; i < decoraciones.size(); ++i) {
+        const auto& sepultura = decoraciones[i];
+        if (!decoracionCargada[sepultura.modelo]) continue;
+        const auto& datos = datosModelos[sepultura.modelo];
+        const float mult = sepultura.modelo == 0 ? MULTIPLICADOR_LAPIDAS_1
+                         : sepultura.modelo == 1 ? MULTIPLICADOR_LAPIDAS_2
+                         : sepultura.modelo == 2 ? MULTIPLICADOR_LAPIDAS_3
+                                                 : MULTIPLICADOR_CRUCES;
+        const float escala = datos.escalaBase * mult * sepultura.escalaExtra;
+        const auto& cajaLocal = modelosDecoracion[sepultura.modelo].getAAbb();
+        const float h = terreno.getHeightTerrain(sepultura.x, sepultura.z);
+        const float y1 = h + (cajaLocal.mins.y - datos.puntoApoyo.y) * escala;
+        const float y2 = h + (cajaLocal.maxs.y - datos.puntoApoyo.y) * escala;
+        if (!std::isfinite(y1) || !std::isfinite(y2)) continue;
+        AbstractModel::OBB caja = crearCajaSepultura(sepultura);
+        caja.c.y = (y1 + y2) * 0.5f;
+        caja.e.y = std::max(0.15f, std::abs(y2 - y1) * 0.5f);
+        obstaculosCamara.push_back({caja, true});
+    }
     std::cout << "[Colisiones] " << obstaculosEscenario.size()
               << " OBB para barda y tumbas. Pulsa C para visualizarlas.\n";
+    std::cout << "[Camara] " << obstaculosCamara.size()
+              << " volumenes contra oclusion de muros y tumbas.\n";
 }
 
 // Reutilizamos testSphereOBox() de Headers/Colisiones.h, como en clase.
@@ -1126,7 +1900,14 @@ bool colisionaConEscenario(const glm::vec2& posicion, float radio,
         if (obstaculoEncontrado) *obstaculoEncontrado = "Limite del terreno";
         return true;
     }
+    if (chocaConGeometriaBarda(posicion, radio)) {
+        if (obstaculoEncontrado) *obstaculoEncontrado = "Barda (geometria OBJ)";
+        return true;
+    }
     for (const auto& obstaculo : obstaculosEscenario) {
+        // Si se construyo la colision geometrica, NO usar las cuatro OBB
+        // genericas: no coinciden con los muros y podrian dejar pasar al jugador.
+        if (!obstaculo.esSepultura && colisionGeometriaBarda) continue;
         // G oculta temporalmente las lapidas; tambien desactiva sus colisiones.
         if (obstaculo.esSepultura && !mostrarLapidas) continue;
         if (testSphereOBox(cuerpo, obstaculo.caja)) {
@@ -1200,21 +1981,171 @@ bool posicionMariachiTocaMomias(const glm::vec2& posicion) {
     return false;
 }
 
+// Misma matriz usada al dibujar el mariachi. Se reutiliza para transformar
+// la boca del canon a coordenadas del mundo sin offsets fijos al torso.
+glm::mat4 matrizMundoMariachi(int clip) {
+    float escalaDelClip = escalaMariachi;
+    if (clip == 2)
+        escalaDelClip *= ESCALA_NODO_MARIACHI_WALK / ESCALA_NODO_MARIACHI_SHOOT;
+    else if (clip == 3)
+        escalaDelClip *= ESCALA_NODO_MARIACHI_WALK / ESCALA_NODO_MARIACHI_DEATH;
+
+    const float altura = terreno.getHeightTerrain(mariachi.posicion.x, mariachi.posicion.y);
+    glm::mat4 matriz(1.0f);
+    matriz = glm::translate(matriz, glm::vec3(mariachi.posicion.x, altura, mariachi.posicion.y));
+    matriz = glm::rotate(matriz,
+        glm::radians(mariachi.giroY + ajusteOrientacionMariachi),
+        glm::vec3(0.0f, 1.0f, 0.0f));
+    return glm::scale(matriz, glm::vec3(escalaDelClip));
+}
+
+// Al disparar, se calcula el punto de salida DESDE el nodo animado del arma.
+// Se conserva la direccion horizontal de apuntado de la camara y el emisor
+// simple de proyectiles. El arma sigue a mixamorig:RightHand.
+void emitirBalaMariachi() {
+    if (!mariachiCargado || mariachi.muerto || !balaCargada) return;
+    for (auto& bala : balas) {
+        if (bala.activa) continue;
+
+        // Shooting (clip 2) trae la malla del revolver. Gun2.003 es hija
+        // de RightHand y su matriz se actualiza con la pose del clip.
+        constexpr int CLIP_DISPARO = 2;
+        constexpr int ANIMACION_DISPARO = 4;
+        modelosMariachi[CLIP_DISPARO].setAnimationIndex(ANIMACION_DISPARO);
+        const glm::mat4 matrizPersonaje = matrizMundoMariachi(CLIP_DISPARO);
+        const float tAnimacion = relojAnimacionMariachi; // Misma pose que dibuja el revolver, incluso tras pausar.
+        glm::vec3 salida(0.0f);
+        const bool bocaEncontrada = modelosMariachi[CLIP_DISPARO].getGunMuzzlePosition(
+            matrizPersonaje, tAnimacion, salida);
+        if (!bocaEncontrada) {
+            // Solo se usa si falta la malla Gun en el FBX.
+            const glm::vec2 frente(-std::sin(anguloCamaraJuego),
+                                     -std::cos(anguloCamaraJuego));
+            const glm::vec2 derecha(std::cos(anguloCamaraJuego),
+                                    -std::sin(anguloCamaraJuego));
+            const glm::vec2 pos = mariachi.posicion + frente * 5.2f + derecha * 1.45f;
+            salida = glm::vec3(pos.x,
+                terreno.getHeightTerrain(mariachi.posicion.x, mariachi.posicion.y)
+                     + ALTURA_OBJETIVO_MARIACHI * 0.56f,
+                pos.y);
+            static bool avisoMostrado = false;
+            if (!avisoMostrado) {
+                std::cerr << "[Bala] No se encontro Gun; usando punto provisional.\n";
+                avisoMostrado = true;
+            }
+        }
+        // +Z local es el frente del modelo; usar la orientacion del ARMA,
+        // no directamente el angulo de la camara. La bala guarda esta
+        // velocidad fija al nacer y continua recta aunque gire la vista.
+        const float giro = glm::radians(mariachi.giroY + ajusteOrientacionMariachi);
+        const glm::vec3 frenteArma(std::sin(giro), 0.0f, std::cos(giro));
+        bala.posicion = salida;
+        bala.velocidad = glm::normalize(frenteArma) * VELOCIDAD_BALA;
+        bala.tiempoVida = VIDA_BALA_SEGUNDOS;
+        bala.activa = true;
+        return;
+    }
+    // Si se ocupan todas las particulas, se omite este disparo.
+}
+
+// Comprobacion por segmentos cortos para que una bala rapida no atraviese
+// tumba, barda ni momia entre dos fotogramas. Se reutilizan las OBB del curso
+// mediante colisionaConEscenario, y una esfera sencilla para el cuerpo enemigo.
+void actualizarBalas(float dt) {
+    if (dt <= 0.0f) return;
+    for (auto& bala : balas) {
+        if (!bala.activa) continue;
+        bala.tiempoVida -= dt;
+        if (bala.tiempoVida <= 0.0f) {
+            bala.activa = false;
+            continue;
+        }
+        const glm::vec3 desde = bala.posicion;
+        const glm::vec3 movimiento = bala.velocidad * dt;
+        const int muestras = std::max(1, static_cast<int>(
+                                   std::ceil(glm::length(movimiento) / 0.7f)));
+        bool impacto = false;
+        for (int k = 1; k <= muestras; ++k) {
+            const glm::vec3 muestra = desde + movimiento *
+                                  (static_cast<float>(k) / muestras);
+            const glm::vec2 puntoXZ(muestra.x, muestra.z);
+            // El suelo y las OBB del escenario detienen el proyectil.
+            if (muestra.y <= terreno.getHeightTerrain(muestra.x, muestra.z) + 0.5f ||
+                colisionaConEscenario(puntoXZ, RADIO_IMPACTO_BALA)) {
+                impacto = true;
+                break;
+            }
+            if (!momiaCargada || !mostrarMomias) continue;
+            for (size_t i = 0; i < estadosMomias.size(); ++i) {
+                auto& momia = estadosMomias[i];
+                if (!momia.inicializada || momia.fase == FaseMomia::Morir) continue;
+                const float h = terreno.getHeightTerrain(momia.posicion.x, momia.posicion.y);
+                const glm::vec3 centro(momia.posicion.x,
+                    h + ALTURA_OBJETIVO_MOMIA * 0.53f, momia.posicion.y);
+                const float radio = std::max(4.0f,
+                    6.2f * escalaMomia / std::max(escalaMomiaInicial, 0.0001f));
+                if (glm::distance(muestra, centro) > radio + RADIO_IMPACTO_BALA)
+                    continue;
+                momia.vida = std::max(0, momia.vida - DANO_BALA);
+                if (momia.vida <= 0) {
+                    cambiarFaseMomia(momia, FaseMomia::Morir);
+                    std::cout << "[Disparo] Momia " << i + 1 << " derrotada.\n";
+                } else {
+                    if (animacionExtraDisponible[2])
+                        cambiarFaseMomia(momia, FaseMomia::Reaccionar);
+                    std::cout << "[Disparo] Momia " << i + 1 << " vida: "
+                              << momia.vida << "/" << VIDA_INICIAL_MOMIA << '\n';
+                }
+                impacto = true;
+                break;
+            }
+            if (impacto) break;
+        }
+        if (impacto) bala.activa = false;
+        else bala.posicion = desde + movimiento;
+    }
+}
+
+void dibujarBalas() {
+    if (!balaCargada) return;
+    shaderIluminacion.setInt("usarBlendmap", 0);
+    shaderIluminacion.setInt("texture1", 0);
+    shaderIluminacion.setVectorFloat2("scaleUV", 0.0f, 0.0f);
+    glActiveTexture(GL_TEXTURE0);
+    glDisable(GL_CULL_FACE);
+    for (const auto& bala : balas) {
+        if (!bala.activa) continue;
+        const glm::vec3 direccion = glm::normalize(bala.velocidad);
+        // El OBJ es largo en X; girar su eje X a la direccion horizontal.
+        const float giro = std::atan2(-direccion.z, direccion.x);
+        glm::mat4 matriz(1.0f);
+        matriz = glm::translate(matriz, bala.posicion);
+        matriz = glm::rotate(matriz, giro, glm::vec3(0.0f, 1.0f, 0.0f));
+        matriz = glm::scale(matriz, glm::vec3(ESCALA_MODELO_BALA));
+        matriz = glm::translate(matriz, -CENTRO_OBJ_BALA);
+        modeloBala.render(matriz);
+    }
+    glEnable(GL_CULL_FACE);
+}
+
 // Movimiento del jugador en XZ relativo a la camara de seguimiento.
 // Avance separado en X y Z para permitir deslizarse junto a una tumba/muro.
 void actualizarMariachi(float dt) {
     if (!mariachiCargado || dt <= 0.0f) return;
+    if (estadoPartida == EstadoPartida::MenuPrincipal ||
+        estadoPartida == EstadoPartida::Pausa ||
+        estadoPartida == EstadoPartida::Victoria) return;
     if (mariachi.muerto) {
         mariachi.segundosMuerte += dt;
         mariachi.animacion = AnimacionMariachi::Death;
         return;
     }
     mariachi.segundosDisparo = std::max(0.0f, mariachi.segundosDisparo - dt);
-    if ((glfwGetKey(ventana, GLFW_KEY_SPACE) == GLFW_PRESS ||
-         mandoXbox.gatilloDerecho) &&
-        mariachiClipsCargados[static_cast<int>(AnimacionMariachi::Shoot)] &&
-        mariachi.segundosDisparo <= 0.0f)
-        mariachi.segundosDisparo = TIEMPO_DISPARO_PRUEBA;
+    const bool gatillo = (glfwGetKey(ventana, GLFW_KEY_SPACE) == GLFW_PRESS ||
+                          mandoXbox.gatilloDerecho);
+    const bool disparoNuevo = gatillo && mariachiClipsCargados[
+                           static_cast<int>(AnimacionMariachi::Shoot)] &&
+                           mariachi.segundosDisparo <= 0.0f;
 
     glm::vec2 movimiento(0.0f);
     if (glfwGetKey(ventana, GLFW_KEY_W) == GLFW_PRESS) movimiento += glm::vec2(-std::sin(anguloCamaraJuego), -std::cos(anguloCamaraJuego));
@@ -1252,6 +2183,19 @@ void actualizarMariachi(float dt) {
         mariachi.giroY = glm::degrees(std::atan2(dir.x, dir.y)) +
                          CORRECCION_ORIENTACION_MARIACHI;
     }
+    // Durante el apuntado o disparo, orientar el torso/revolver hacia el frente de la
+    // vista TPS. Asi la boca del arma y el proyectil apuntan en la misma
+    // direccion; no se curva una bala existente al girar la camara.
+    if (apuntando || gatillo || mariachi.segundosDisparo > 0.0f) {
+        const glm::vec2 frente(-std::sin(anguloCamaraJuego),
+                                -std::cos(anguloCamaraJuego));
+        mariachi.giroY = glm::degrees(std::atan2(frente.x, frente.y))
+                         - ajusteOrientacionMariachi;
+    }
+    if (disparoNuevo) {
+        mariachi.segundosDisparo = TIEMPO_DISPARO_PRUEBA;
+        emitirBalaMariachi();
+    }
     if (mariachi.segundosDisparo > 0.0f && mariachiClipsCargados[2])
         mariachi.animacion = AnimacionMariachi::Shoot;
     else if (caminando && mariachiClipsCargados[1])
@@ -1278,21 +2222,8 @@ void dibujarMariachi() {
     }
     modelosMariachi[clip].setAnimationIndex(animacion);
 
-    // Carga y dibuja la misma altura visual incluso si un clip procede de
-    // otro FBX con una escala de nodo distinta (incluido Death, nodo 1).
-    float escalaDelClip = escalaMariachi;
-    if (clip == 2)
-        escalaDelClip *= ESCALA_NODO_MARIACHI_WALK / ESCALA_NODO_MARIACHI_SHOOT;
-    else if (clip == 3)
-        escalaDelClip *= ESCALA_NODO_MARIACHI_WALK / ESCALA_NODO_MARIACHI_DEATH;
-
-    const float altura = terreno.getHeightTerrain(mariachi.posicion.x, mariachi.posicion.y);
-    glm::mat4 matriz(1.0f);
-    matriz = glm::translate(matriz, glm::vec3(mariachi.posicion.x, altura, mariachi.posicion.y));
-    matriz = glm::rotate(matriz,
-                glm::radians(mariachi.giroY + ajusteOrientacionMariachi),
-                glm::vec3(0.0f, 1.0f, 0.0f));
-    matriz = glm::scale(matriz, glm::vec3(escalaDelClip));
+    // Emplear la misma transformacion que utiliza la boca del canon.
+    const glm::mat4 matriz = matrizMundoMariachi(clip);
     shaderIluminacion.setInt("usarBlendmap", 0);
     shaderIluminacion.setInt("texture1", 0);
     shaderIluminacion.setVectorFloat2("scaleUV", 0.0f, 0.0f);
@@ -1302,8 +2233,37 @@ void dibujarMariachi() {
         modelosMariachi[clip].renderAtTime(matriz, std::min(mariachi.segundosMuerte,
                                              DURACION_MUERTE_MARIACHI - 0.06f));
     else
-        modelosMariachi[clip].render(matriz);
+        modelosMariachi[clip].renderAtTime(matriz, relojAnimacionMariachi);
     glEnable(GL_CULL_FACE);
+}
+
+// Interseccion de un segmento de camara con una OBB en 3D.
+// Version SLAB del metodo visto en clase: se utiliza t en [0,1]
+// y un radio pequeno para evitar que la camara atraviese la geometria.
+bool interseccionCamaraOBB(const glm::vec3& origen,
+                          const glm::vec3& destino,
+                          const AbstractModel::OBB& caja,
+                          float& entrada) {
+    const glm::quat rotacionInversa = glm::inverse(caja.u);
+    const glm::vec3 a = rotacionInversa * (origen - caja.c);
+    const glm::vec3 b = rotacionInversa * (destino - caja.c);
+    const glm::vec3 d = b - a;
+    const glm::vec3 e = caja.e + glm::vec3(RADIO_CAMARA_COLISION);
+    float tMin = 0.0f, tMax = 1.0f;
+    for (int eje = 0; eje < 3; ++eje) {
+        if (std::abs(d[eje]) < 0.00001f) {
+            if (a[eje] < -e[eje] || a[eje] > e[eje]) return false;
+        } else {
+            float t1 = (-e[eje] - a[eje]) / d[eje];
+            float t2 = ( e[eje] - a[eje]) / d[eje];
+            if (t1 > t2) std::swap(t1, t2);
+            tMin = std::max(tMin, t1);
+            tMax = std::min(tMax, t2);
+            if (tMin > tMax) return false;
+        }
+    }
+    entrada = tMin;
+    return true;
 }
 
 glm::mat4 calcularVistaActual() {
@@ -1312,57 +2272,281 @@ glm::mat4 calcularVistaActual() {
         return camara->getViewMatrix();
     }
     const float h = terreno.getHeightTerrain(mariachi.posicion.x, mariachi.posicion.y);
-    // Enfocar el torso del personaje, no su posicion (pies) sobre el suelo.
-    // A esta distancia y con FOV=45 el cuerpo de 21 unidades cabe completo.
-    const glm::vec3 objetivo(mariachi.posicion.x, h + ALTURA_OBJETIVO_MARIACHI * 0.54f,
-                             mariachi.posicion.y);
-    const float distanciaHorizontal = distanciaCamaraJuego * std::cos(inclinacionCamaraJuego);
-    posicionCamaraDibujo = objetivo + glm::vec3(
-        std::sin(anguloCamaraJuego) * distanciaHorizontal,
-        std::sin(inclinacionCamaraJuego) * distanciaCamaraJuego,
-        std::cos(anguloCamaraJuego) * distanciaHorizontal);
-    return glm::lookAt(posicionCamaraDibujo, objetivo, glm::vec3(0.0f, 1.0f, 0.0f));
-}
-
-// Inicializar patrullas originales, ahora usadas como puntos de aparicion.
-void inicializarEstadosMomias() {
-    for (size_t i = 0; i < patrullasMomias.size(); ++i) {
-        const auto& patrulla = patrullasMomias[i];
-        auto& estado = estadosMomias[i];
-        const glm::vec2 trayecto = patrulla.fin - patrulla.inicio;
-        const float longitud = glm::length(trayecto);
-        if (longitud < 0.001f) continue;
-        const glm::vec2 dir = trayecto / longitud;
-        const float t = std::fmod(patrulla.desfase, longitud * 2.0f);
-        estado.haciaFin = t <= longitud;
-        estado.posicion = patrulla.inicio + dir *
-                         (estado.haciaFin ? t : (2.0f * longitud - t));
-        if (colisionaConEscenario(estado.posicion, radioMomiaActual())) {
-            for (int paso = 0; paso <= 30; ++paso) {
-                const glm::vec2 candidato = patrulla.inicio +
-                                        dir * (longitud * paso / 30.0f);
-                if (!colisionaConEscenario(candidato, radioMomiaActual())) {
-                    estado.posicion = candidato;
+    // Camara sobre el hombro DERECHO: personaje ligeramente a la izquierda
+    // y la mirada concentrada en el area hacia la que apunta.
+    const glm::vec3 pivote(mariachi.posicion.x,
+                           h + ALTURA_OBJETIVO_MARIACHI * 0.64f,
+                           mariachi.posicion.y);
+    const glm::vec3 frente(-std::sin(anguloCamaraJuego), 0.0f,
+                            -std::cos(anguloCamaraJuego));
+    const glm::vec3 derecha(std::cos(anguloCamaraJuego), 0.0f,
+                            -std::sin(anguloCamaraJuego));
+    // Interpolar la ubicacion de la camara, no la del jugador: LT no teletransporta.
+    const float distanciaActual = glm::mix(distanciaCamaraJuego,
+                                            DISTANCIA_CAMARA_APUNTAR, mezclaApuntado);
+    const float hombroActual = glm::mix(DESPLAZAMIENTO_HOMBRO,
+                                         DESPLAZAMIENTO_HOMBRO_APUNTAR, mezclaApuntado);
+    const float miraAdelante = glm::mix(DISTANCIA_MIRADA_ADELANTE,
+                                          DISTANCIA_MIRADA_APUNTAR, mezclaApuntado);
+    const glm::vec3 desplazamiento =
+        -frente * (distanciaActual * std::cos(inclinacionCamaraJuego)) +
+        glm::vec3(0.0f, std::sin(inclinacionCamaraJuego) * distanciaActual, 0.0f) +
+        derecha * hombroActual;
+    const glm::vec3 posicionDeseada = pivote + desplazamiento;
+    const float longitud = glm::length(desplazamiento);
+    float fraccionLibre = 1.0f;
+    if (longitud > 0.01f) {
+        // Colision de camara contra la MISMA geometria real del muro que
+        // bloquea el movimiento del mariachi; no el AABB global del OBJ.
+        if (colisionGeometriaBarda) {
+            const int pasos = std::max(1, static_cast<int>(std::ceil(longitud / 0.55f)));
+            for (int i = 1; i <= pasos; ++i) {
+                const float t = static_cast<float>(i) / pasos;
+                const glm::vec3 punto = glm::mix(pivote, posicionDeseada, t);
+                if (chocaConGeometriaBarda(glm::vec2(punto.x, punto.z),
+                                          RADIO_CAMARA_COLISION, &punto.y)) {
+                    fraccionLibre = std::max(0.0f,
+                        t - MARGEN_CAMARA_OBSTACULO / longitud);
                     break;
                 }
             }
         }
-        const glm::vec2 mirada = estado.haciaFin ? dir : -dir;
-        estado.giroY = glm::degrees(std::atan2(mirada.x, mirada.y)) +
-                       CORRECCION_ORIENTACION_MOMIA;
+        for (const auto& obstaculo : obstaculosCamara) {
+            if (obstaculo.esSepultura && !mostrarLapidas) continue;
+            if (!obstaculo.esSepultura && colisionGeometriaBarda) continue;
+            float entrada = 0.0f;
+            if (interseccionCamaraOBB(pivote, posicionDeseada,
+                                     obstaculo.caja, entrada)) {
+                fraccionLibre = std::min(fraccionLibre, std::max(0.0f,
+                    entrada - MARGEN_CAMARA_OBSTACULO / longitud));
+            }
+        }
+    }
+    posicionCamaraDibujo = pivote + desplazamiento * fraccionLibre;
+    if (glm::length(posicionCamaraDibujo - pivote) < 0.05f)
+        posicionCamaraDibujo = pivote + glm::vec3(0.0f, 0.5f, 0.0f);
+    // Mirar por delante del personaje, no solo a su espalda.
+    const glm::vec3 puntoMira = pivote + frente * miraAdelante;
+    return glm::lookAt(posicionCamaraDibujo, puntoMira,
+                       glm::vec3(0.0f, 1.0f, 0.0f));
+}
+
+// Inicializar patrullas originales, ahora usadas como puntos de aparicion.
+// Posiciones candidatas para 3, 5 y 7 enemigos. Se buscan lugares libres:
+// no hay teletransporte sobre tumbas, muros, mariachi ni otras momias.
+const std::array<glm::vec2,7> lugaresOleadas = {{
+    {  0.0f,   8.0f}, {-58.0f, -12.0f}, { 57.0f, -28.0f},
+    { -8.0f, -68.0f}, {-48.0f, 62.0f}, { 48.0f, 60.0f}, {-86.0f, 14.0f}
+}};
+
+bool lugarLibreParaMomia(const glm::vec2& candidato, int indice) {
+    if (std::abs(candidato.x) > 120.0f || std::abs(candidato.y) > 120.0f)
+        return false;
+    if (colisionaConEscenario(candidato, radioMomiaActual())) return false;
+    if (glm::distance(candidato,mariachi.posicion) < 22.0f) return false;
+    for (int j=0; j<indice; ++j) {
+        if (!estadosMomias[j].inicializada) continue;
+        if (glm::distance(candidato,estadosMomias[j].posicion) <
+            radioMomiaActual()*2.7f) return false;
+    }
+    return true;
+}
+
+void iniciarOleada(int nuevaOleada) {
+    oleadaActual = glm::clamp(nuevaOleada,1,3);
+    estadoPartida = EstadoPartida::Jugando;
+    esperaOleada = 0.0f;
+    for (auto& estado : estadosMomias) estado = EstadoMomia{};
+    const int cantidad = MOMIAS_POR_OLEADA[oleadaActual-1];
+    int creadas = 0;
+    for (int i=0; i<cantidad; ++i) {
+        const glm::vec2 base = lugaresOleadas[static_cast<size_t>(i)];
+        glm::vec2 lugar = base;
+        bool disponible = false;
+        // Intento directo, despues anillos concentricos deterministas.
+        for (int anillo=0; anillo<8 && !disponible; ++anillo) {
+            const float radio = anillo==0 ? 0.0f : anillo*7.0f;
+            for (int paso=0; paso<(anillo==0 ? 1 : 32); ++paso) {
+                const float angulo = glm::two_pi<float>() * (paso/32.0f);
+                const glm::vec2 candidato = base + radio *
+                    glm::vec2(std::cos(angulo),std::sin(angulo));
+                if (lugarLibreParaMomia(candidato,i)) {
+                    lugar = candidato;
+                    disponible = true;
+                    break;
+                }
+            }
+        }
+        // Recorrido completo si la posicion preferida estaba obstruida.
+        if (!disponible) for (int z=-110; z<=110 && !disponible; z+=10)
+            for (int x=-110; x<=110; x+=10) {
+                const glm::vec2 candidato(x,z);
+                if (lugarLibreParaMomia(candidato,i)) {
+                    lugar=candidato;
+                    disponible=true;
+                    break;
+                }
+            }
+        if (!disponible) {
+            std::cerr << "[Oleadas] No se encontro posicion libre para momia " << i+1 << '\n';
+            continue;
+        }
+        auto& estado = estadosMomias[static_cast<size_t>(i)];
+        estado.posicion = lugar;
+        estado.giroY = glm::degrees(std::atan2(
+            mariachi.posicion.x-lugar.x,mariachi.posicion.y-lugar.y));
         estado.inicializada = true;
+        estado.vida = VIDA_INICIAL_MOMIA;
         estado.obstaculoAnterior = false;
-        cambiarFaseMomia(estado, animacionExtraDisponible[0] ?
-                         FaseMomia::Levantarse : FaseMomia::Perseguir);
-        // Aparicion escalonada para que no comiencen totalmente sincronizadas.
-        estado.tiempoFase = -(0.38f * static_cast<float>(i));
+        cambiarFaseMomia(estado,animacionExtraDisponible[0] ?
+                         FaseMomia::Levantarse:FaseMomia::Perseguir);
+        estado.tiempoFase = -0.33f*static_cast<float>(i);
+        ++creadas;
+    }
+    std::cout << "[Oleadas] OLEADA " << oleadaActual << "/3. "
+              << creadas << " momias activadas.\n";
+    actualizarTituloPartida();
+}
+
+void inicializarEstadosMomias() {
+    iniciarOleada(1);
+}
+
+void reiniciarPartidaCompleta() {
+    if (!mariachiCargado) return;
+    mariachi = EstadoMariachi{};
+    mariachi.posicion = posicionInicialMariachi;
+    for (auto& bala : balas) bala = ParticulaBala{};
+    relojAnimacionMariachi = 0.0f;
+    mezclaApuntado = 0.0f;
+    apuntando = false;
+    anguloCamaraJuego = 0.0f;
+    inclinacionCamaraJuego = glm::radians(12.0f);
+    distanciaCamaraJuego = DISTANCIA_CAMARA_JUEGO;
+    camaraSeguimiento = true;
+    inicializarEstadosMomias(); // Cambia a Jugando y activa oleada 1.
+    actualizarTituloPartida();
+    std::cout << "[Juego] Nueva partida: 100 de vida y oleada 1.\n";
+}
+
+void mostrarMenuPrincipal() {
+    estadoPartida = EstadoPartida::MenuPrincipal;
+    opcionMenu = 0;
+    apuntando = false;
+    actualizarTituloPartida();
+}
+
+void alternarPausa() {
+    if (estadoPartida == EstadoPartida::Pausa) {
+        estadoPartida = faseAntesDePausa;
+        opcionMenu = 0;
+    } else if (estadoPartida == EstadoPartida::Jugando ||
+               estadoPartida == EstadoPartida::Transicion) {
+        faseAntesDePausa = estadoPartida;
+        estadoPartida = EstadoPartida::Pausa;
+        opcionMenu = 0;
+        apuntando = false;
+    }
+    actualizarTituloPartida();
+}
+
+int cantidadOpcionesMenu() {
+    switch (estadoPartida) {
+        case EstadoPartida::MenuPrincipal: return 2; // Iniciar, salir.
+        case EstadoPartida::Pausa: return 3;         // Seguir, reiniciar, menu.
+        case EstadoPartida::Victoria:
+        case EstadoPartida::Derrota: return 2;       // Reintentar, menu.
+        default: return 0;
+    }
+}
+
+void moverOpcionMenu(int movimiento) {
+    const int total = cantidadOpcionesMenu();
+    if (total <= 0) return;
+    opcionMenu = (opcionMenu + movimiento + total) % total;
+}
+
+void confirmarOpcionMenu() {
+    const EstadoPartida estado = estadoPartida;
+    switch (estado) {
+        case EstadoPartida::MenuPrincipal:
+            if (opcionMenu == 0) reiniciarPartidaCompleta();
+            else salir = true;
+            break;
+        case EstadoPartida::Pausa:
+            if (opcionMenu == 0) alternarPausa();
+            else if (opcionMenu == 1) reiniciarPartidaCompleta();
+            else mostrarMenuPrincipal();
+            break;
+        case EstadoPartida::Victoria:
+        case EstadoPartida::Derrota:
+            if (opcionMenu == 0) reiniciarPartidaCompleta();
+            else mostrarMenuPrincipal();
+            break;
+        default: break;
+    }
+}
+
+// Mando Xbox: un evento por pulsacion, evitando repetir al mantener A o D-pad.
+// START pausa/reanuda; A confirma; B cancela una pausa.
+void procesarMandoMenus() {
+    if (!mandoXbox.disponible) {
+        botonInicioAnterior = botonAAnterior = botonBAnterior = false;
+        direccionMenuAnterior = 0;
+        return;
+    }
+    if (mandoXbox.botonInicio && !botonInicioAnterior) {
+        alternarPausa();
+    }
+    const int direccion =
+        (mandoXbox.crucetaArriba || mandoXbox.stickIzquierdo.y < -0.65f) ? -1 :
+        (mandoXbox.crucetaAbajo || mandoXbox.stickIzquierdo.y > 0.65f) ? 1 : 0;
+    if (direccion != 0 && direccionMenuAnterior == 0) moverOpcionMenu(direccion);
+    if (mandoXbox.botonB && !botonBAnterior && estadoPartida == EstadoPartida::Pausa)
+        alternarPausa();
+    if (mandoXbox.botonA && !botonAAnterior) confirmarOpcionMenu();
+    botonInicioAnterior = mandoXbox.botonInicio;
+    botonAAnterior = mandoXbox.botonA;
+    botonBAnterior = mandoXbox.botonB;
+    direccionMenuAnterior = direccion;
+}
+
+// Una oleada termina cuando todas las momias fueron eliminadas.
+// Esperamos a que acabe la ultima animacion de muerte antes de avanzar.
+void actualizarOleadas(float dt) {
+    if (!momiaCargada || !mariachiCargado || dt <= 0.0f) return;
+    if (mariachi.muerto || mariachi.vida<=0) {
+        if (estadoPartida != EstadoPartida::Derrota) {
+            estadoPartida = EstadoPartida::Derrota;
+            actualizarTituloPartida();
+        }
+        return;
+    }
+    if (estadoPartida == EstadoPartida::Victoria ||
+        estadoPartida == EstadoPartida::Derrota) return;
+    if (estadoPartida == EstadoPartida::Jugando && enemigosVivos()==0) {
+        estadoPartida=EstadoPartida::Transicion;
+        esperaOleada=PAUSA_ENTRE_OLEADAS;
+        std::cout << "[Oleadas] Oleada " << oleadaActual << " superada.\n";
+    }
+    if (estadoPartida == EstadoPartida::Transicion) {
+        esperaOleada-=dt;
+        if (esperaOleada<=0.0f) {
+            if (oleadaActual>=3) {
+                estadoPartida=EstadoPartida::Victoria;
+                opcionMenu = 0;
+                actualizarTituloPartida();
+                std::cout << "[Juego] Victoria: usa A para jugar de nuevo o volver al menu.\n";
+            } else iniciarOleada(oleadaActual+1);
+        }
     }
 }
 
 // Cada momia tiene su tiempo de clip independiente y comparte las mallas
 // cargadas de cada animacion. No se mezclan modelos con esqueletos distintos.
 void actualizarMomias(float dt) {
-    if (!momiaCargada || !mostrarMomias || dt <= 0.0f) return;
+    if (!momiaCargada || !mostrarMomias || dt <= 0.0f ||
+        estadoPartida == EstadoPartida::Victoria) return;
     for (size_t i = 0; i < estadosMomias.size(); ++i) {
         auto& estado = estadosMomias[i];
         if (!estado.inicializada) continue;
@@ -1398,14 +2582,15 @@ void actualizarMomias(float dt) {
                     std::cout << "[Combate] Momia " << i + 1
                               << " golpeo al mariachi. Vida restante: "
                               << mariachi.vida << "/100\n";
-                    const std::string titulo = "Serenata de Ultratumba - Vida: " +
-                                               std::to_string(mariachi.vida) + "/100";
-                    glfwSetWindowTitle(ventana, titulo.c_str());
+                    actualizarTituloPartida();
                     if (mariachi.vida == 0) {
                         mariachi.muerto = true;
                         mariachi.segundosMuerte = 0.0f;
                         mariachi.animacion = AnimacionMariachi::Death;
-                        std::cout << "[Combate] Mariachi derrotado. Pulsa R para reiniciar.\n";
+                        estadoPartida = EstadoPartida::Derrota;
+                        opcionMenu = 0;
+                        actualizarTituloPartida();
+                        std::cout << "[Combate] Mariachi derrotado. Usa el menu para reintentar.\n";
                     }
                 }
             }
@@ -1543,7 +2728,30 @@ void dibujarColisionadores(const glm::mat4& vista, const glm::mat4& proyeccion) 
     shaderColision.setMatrix4("view", 1, GL_FALSE, glm::value_ptr(vista));
     shaderColision.setMatrix4("projection", 1, GL_FALSE, glm::value_ptr(proyeccion));
     glDisable(GL_CULL_FACE);
+    // Mostrar puntos de la geometria real del muro (muestra ligera).
+    if (colisionGeometriaBarda) {
+        int dibujadas = 0;
+        for (int z = 0; z < RESOLUCION_BARDA && dibujadas < 500; z += 2) {
+            for (int x = 0; x < RESOLUCION_BARDA && dibujadas < 500; x += 2) {
+                const auto& celda = celdasBarda[z * RESOLUCION_BARDA + x];
+                if (!celda.ocupada) continue;
+                const float px = x * TAMANO_CELDA_BARDA - TAMANO_TERRENO * 0.5f
+                                  + TAMANO_CELDA_BARDA * 0.5f;
+                const float pz = z * TAMANO_CELDA_BARDA - TAMANO_TERRENO * 0.5f
+                                  + TAMANO_CELDA_BARDA * 0.5f;
+                glm::mat4 m(1.0f);
+                m = glm::translate(m, glm::vec3(px,
+                    terreno.getHeightTerrain(px, pz) + 1.0f, pz));
+                m = glm::scale(m, glm::vec3(TAMANO_CELDA_BARDA * 2.0f,
+                                           2.0f, TAMANO_CELDA_BARDA * 2.0f));
+                cajaColision.enableWireMode();
+                cajaColision.render(m);
+                ++dibujadas;
+            }
+        }
+    }
     for (const auto& obstaculo : obstaculosEscenario) {
+        if (!obstaculo.esSepultura && colisionGeometriaBarda) continue;
         if (obstaculo.esSepultura && !mostrarLapidas) continue;
         const auto& caja = obstaculo.caja;
         // Las cajas de colision se proyectan en XZ; para visualizarlas
@@ -1637,7 +2845,9 @@ void dibujarEscena() {
     if (anchoActual <= 0 || altoActual <= 0) return;
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     const float aspecto = static_cast<float>(anchoActual) / static_cast<float>(altoActual);
-    const glm::mat4 proyeccion = glm::perspective(glm::radians(45.0f), aspecto,
+    const float fov = glm::mix(CAMPO_VISION_NORMAL, CAMPO_VISION_APUNTAR,
+                                mezclaApuntado);
+    const glm::mat4 proyeccion = glm::perspective(glm::radians(fov), aspecto,
                                                   0.1f, 600.0f);
     const glm::mat4 vista = calcularVistaActual();
 
@@ -1652,14 +2862,18 @@ void dibujarEscena() {
     dibujarBarda();
     dibujarMomias();
     dibujarMariachi();
+    dibujarBalas();
     dibujarDecoracion();
     dibujarColisionadores(vista, proyeccion);
     dibujarSkybox();
+    // HUD al final, siempre delante de la escena 3D.
+    dibujarHUDVida();
 }
 
 void liberarRecursos() {
     if (!ventana) return;
     if (bardaCargada) barda.destroy();
+    if (balaCargada) modeloBala.destroy();
     if (momiaCargada) modeloMomia.destroy();
     for (size_t i = 0; i < animacionesExtraMomia.size(); ++i)
         if (animacionExtraDisponible[i]) animacionesExtraMomia[i].destroy();
@@ -1678,6 +2892,14 @@ void liberarRecursos() {
     const GLuint texturas[] = {blendmapID, tierraSecaID, sueloRocaID, pastoSecoID, tierraRemovidaID};
     glDeleteTextures(5, texturas);
     glDeleteTextures(1, &texturaSkybox);
+    if (hudTexturaFondo) glDeleteTextures(1, &hudTexturaFondo);
+    if (hudTexturaRelleno) glDeleteTextures(1, &hudTexturaRelleno);
+    if (hudVBO) glDeleteBuffers(1, &hudVBO);
+    if (hudVAO) glDeleteVertexArrays(1, &hudVAO);
+    if (hudVBOTexto) glDeleteBuffers(1, &hudVBOTexto);
+    if (hudVAOTexto) glDeleteVertexArrays(1, &hudVAOTexto);
+    if (hudTexturaBlanca) glDeleteTextures(1, &hudTexturaBlanca);
+    if (hudPrograma) glDeleteProgram(hudPrograma);
     glfwDestroyWindow(ventana);
     ventana = nullptr;
     glfwTerminate();
@@ -1695,14 +2917,29 @@ int main() {
 
         glfwPollEvents();
         leerMandoXbox();  // Detecta incluso si se conecta despues de iniciar.
-        if (glfwGetMouseButton(ventana, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS &&
+        procesarMandoMenus();
+        // Solo calculamos movimiento, tiros, IA y fisica si hay partida activa.
+        const bool partidaActiva = estadoPartida == EstadoPartida::Jugando ||
+                                   estadoPartida == EstadoPartida::Transicion;
+        // Modo apuntado: solo mientras se mantiene LT, o clic derecho sin mando.
+        // No altera la direccion de balas ya emitidas ni la posicion del mariachi.
+        apuntando = partidaActiva && camaraSeguimiento && mariachiCargado && !mariachi.muerto &&
+            (mandoXbox.gatilloIzquierdo ||
+             glfwGetMouseButton(ventana, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS);
+        const float objetivo = apuntando ? 1.0f : 0.0f;
+        const float rapidez = 1.0f - std::exp(-VELOCIDAD_TRANSICION_APUNTADO * (partidaActiva ? deltaTime : 0.0f));
+        mezclaApuntado = glm::mix(mezclaApuntado, objetivo, rapidez);
+        if (std::abs(mezclaApuntado - objetivo) < 0.001f)
+            mezclaApuntado = objetivo;
+        if (partidaActiva &&
+            glfwGetMouseButton(ventana, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS &&
             camaraSeguimiento && mariachiCargado) {
             anguloCamaraJuego += desplazamientoX * 0.006f;
             inclinacionCamaraJuego = glm::clamp(
                 inclinacionCamaraJuego - desplazamientoY * 0.003f,
-                glm::radians(-10.0f), glm::radians(65.0f));
+                glm::radians(-8.0f), glm::radians(56.0f));
         }
-        if (camaraSeguimiento && mariachiCargado && mandoXbox.disponible) {
+        if (partidaActiva && camaraSeguimiento && mariachiCargado && mandoXbox.disponible) {
             // Camara en tercera persona, independiente del stick izquierdo.
             // Movimiento suave e independiente de la cantidad de FPS.
             anguloCamaraJuego += mandoXbox.stickDerecho.x *
@@ -1710,17 +2947,17 @@ int main() {
             inclinacionCamaraJuego = glm::clamp(
                 inclinacionCamaraJuego - mandoXbox.stickDerecho.y *
                                          SENSIBILIDAD_CAMARA_XBOX_Y * deltaTime,
-                glm::radians(-10.0f), glm::radians(65.0f));
+                glm::radians(-8.0f), glm::radians(56.0f));
             // Botones LB/RB: zoom suave opcional.
             const float zoom = (mandoXbox.botonRB ? 1.0f : 0.0f) -
                                (mandoXbox.botonLB ? 1.0f : 0.0f);
             distanciaCamaraJuego = glm::clamp(
                 distanciaCamaraJuego + zoom * ZOOM_MANDO_POR_SEGUNDO * deltaTime,
-                24.0f, 75.0f);
+                DISTANCIA_CAMARA_MIN, DISTANCIA_CAMARA_MAX);
         }
-        if (camaraSeguimiento && mariachiCargado) {
+        if (partidaActiva && camaraSeguimiento && mariachiCargado) {
             actualizarMariachi(deltaTime);
-        } else {
+        } else if (partidaActiva) {
         if (glfwGetKey(ventana, GLFW_KEY_W) == GLFW_PRESS)
             camara->moveFrontCamera(true, deltaTime);
         if (glfwGetKey(ventana, GLFW_KEY_S) == GLFW_PRESS)
@@ -1736,7 +2973,16 @@ int main() {
         desplazamientoX = 0.0f;
         desplazamientoY = 0.0f;
 
-        actualizarMomias(deltaTime);
+        if (partidaActiva) {
+            relojAnimacionMariachi += deltaTime;
+            actualizarMomias(deltaTime);
+            actualizarBalas(deltaTime);
+            actualizarOleadas(deltaTime);
+        } else if (estadoPartida == EstadoPartida::Derrota && mariachi.muerto) {
+            // Completar visualmente la muerte, sin seguir moviendo enemigos ni balas.
+            mariachi.segundosMuerte = std::min(DURACION_MUERTE_MARIACHI,
+                                               mariachi.segundosMuerte + deltaTime);
+        }
         TimeManager::Instance().CalculateFrameRate(false);
         dibujarEscena();
         glfwSwapBuffers(ventana);

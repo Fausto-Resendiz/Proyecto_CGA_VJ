@@ -48,6 +48,11 @@ public:
 	void render(glm::mat4 parentTrans = glm::mat4(1.0f));
 	// Tiempo local del clip: permite iniciar una animacion desde 0 por instancia.
 	void renderAtTime(glm::mat4 parentTrans, float tiempoAnimacionSegundos);
+    // Devuelve la posicion mundial de la boca del canon del arma rigida
+    // emparentada a mixamorig:RightHand en el FBX del mariachi.
+    bool getGunMuzzlePosition(const glm::mat4& matrizModelo,
+                              float tiempoAnimacionSegundos,
+                              glm::vec3& posicionMundo) const;
 	virtual bool rayPicking(glm::vec3 init, glm::vec3 end, glm::vec3 &intersection);
 	std::vector<Mesh*> getMeshes() {
 		return meshes;

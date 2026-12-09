@@ -266,6 +266,61 @@ void Model::renderAtTime(glm::mat4 parentTrans, float tiempoAnimacionSegundos) {
 	}
 }
 
+// Calcula el punto mas adelantado del canon usando el mesh Gun2.002/Gun2.003.
+// En los FBX reales recibidos, el canon termina en el EXTREMO -X del mesh.
+// Se reutiliza la misma cadena de transformaciones animadas que renderAtTime
+// aplica al revolver, por lo que sigue la mano incluso durante Shooting.
+bool Model::getGunMuzzlePosition(const glm::mat4& matrizModelo,
+                                 float tiempoAnimacionSegundos,
+                                 glm::vec3& posicionMundo) const {
+    if (!scene || !scene->mRootNode || scene->mNumMeshes == 0) return false;
+    const aiNode* nodoArma = nullptr;
+    const aiMesh* mallaArma = nullptr;
+    for (const Mesh* mesh : meshes) {
+        const auto it = g_mallasAdjuntasMariachi.find(mesh);
+        if (it == g_mallasAdjuntasMariachi.end()) continue;
+        nodoArma = it->second;
+        if (!nodoArma || nodoArma->mNumMeshes == 0) continue;
+        const unsigned int indice = nodoArma->mMeshes[0];
+        if (indice < scene->mNumMeshes) {
+            mallaArma = scene->mMeshes[indice];
+            if (mallaArma && mallaArma->mNumVertices > 0) break;
+        }
+    }
+    if (!nodoArma || !mallaArma || !mallaArma->mVertices) return false;
+
+    float minimoX = mallaArma->mVertices[0].x;
+    float maximoX = minimoX;
+    for (unsigned int i = 1; i < mallaArma->mNumVertices; ++i) {
+        minimoX = std::min(minimoX, mallaArma->mVertices[i].x);
+        maximoX = std::max(maximoX, mallaArma->mVertices[i].x);
+    }
+    const float tolerancia = std::max(0.0001f, (maximoX - minimoX) * 0.01f);
+    glm::vec3 extremo(0.0f);
+    unsigned int cantidad = 0;
+    for (unsigned int i = 0; i < mallaArma->mNumVertices; ++i) {
+        const aiVector3D& v = mallaArma->mVertices[i];
+        if (v.x <= minimoX + tolerancia) {
+            extremo += glm::vec3(v.x, v.y, v.z);
+            ++cantidad;
+        }
+    }
+    if (cantidad == 0) return false;
+    extremo /= static_cast<float>(cantidad);
+    extremo.x = minimoX - 0.15f; // Apenas fuera del canon para evitar solaparlo.
+
+    const int clipSeguro = animationIndex >= 0 &&
+        static_cast<unsigned int>(animationIndex) < scene->mNumAnimations
+        ? animationIndex : 0;
+    const glm::mat4 armaAnimada = m_GlobalInverseTransform *
+        calcularTransformacionAdjunto(scene, nodoArma, clipSeguro,
+                                      tiempoAnimacionSegundos);
+    posicionMundo = glm::vec3(matrizModelo * armaAnimada * glm::vec4(extremo, 1.0f));
+    return std::isfinite(posicionMundo.x) &&
+           std::isfinite(posicionMundo.y) &&
+           std::isfinite(posicionMundo.z);
+}
+
 void Model::loadModel(const std::string & path) {
 	// El ajuste se aplica a los FBX de la carpeta models/mixamo.
 	// Se conserva el comportamiento original para los demas modelos.
