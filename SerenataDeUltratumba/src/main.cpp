@@ -16,9 +16,24 @@
 #include <limits>
 #include <sstream>
 #include <cstdlib>
+#include <chrono>
+#include <thread>
+#include <cstring>
+#include <AL/al.h>
+#include <AL/alc.h>
 
 #include <GL/glew.h>
 #include <GLFW/glfw3.h>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #define GLM_FORCE_RADIANS
 #include <glm/glm.hpp>
@@ -43,6 +58,24 @@ namespace {
 constexpr int ANCHO_VENTANA = 1280;
 constexpr int ALTO_VENTANA = 720;
 constexpr float TAMANO_TERRENO = 300.0f;
+// Efectos permanentes de ambientacion: niebla de distancia y sombras direccionales.
+// No se pueden desactivar durante el juego.
+constexpr int RESOLUCION_SOMBRAS = 2048;
+// Bruma de suelo tenue: aparece a media distancia y se disipa
+// gradualmente antes de llegar a la cintura del personaje.
+// Las alturas se miden en unidades del mundo (suelo mayormente Y=0..5).
+constexpr float NIEBLA_INICIO = 15.0f;
+constexpr float NIEBLA_FIN = 100.0f;
+constexpr float NIEBLA_INTENSIDAD = 0.58f;
+constexpr float NIEBLA_ALTURA_BASE = 2.0f;
+constexpr float NIEBLA_ALTURA_TOPE = 10.0f;
+// La bruma conserva su altura/densidad; solo toma una tonalidad mas fria.
+const glm::vec3 COLOR_BRUMA(0.16f, 0.19f, 0.25f);
+// Luna direccional permanente + cuatro luces puntuales calidas de velas.
+// No se generan mapas de sombras adicionales para las velas: mantenemos el
+// shadow mapping lunar tal como estaba, sin cuatro pases extra por frame.
+const glm::vec3 DIRECCION_LUZ_LUNAR = glm::normalize(glm::vec3(-0.72f, -0.64f, -0.38f));
+
 // Veces que se repite cada material sobre todo el terreno.
 // De 50 a 6 repeticiones por eje para ampliar el patron del suelo.
 constexpr float REPETICIONES_SUELO = 6.0f;
@@ -60,6 +93,13 @@ constexpr float MULTIPLICADOR_PASTO_3D = 15.0f;
 constexpr float FACTOR_ALTURA_PASTO = 2.0f;
 
 const char* RUTA_BARDA = "../models/Barda/barda.obj";
+// Vela del usuario: un unico OBJ/MTL importado una vez y renderizado cuatro veces.
+const char* RUTA_VELA = "../models/Vela/vela.obj";
+constexpr float ESCALA_VELA = 0.38f; // Altura visual ~4.56 unidades (mariachi ~21).
+// Centro horizontal y base reales calculados del OBJ original de Blender.
+const glm::vec3 APOYO_VELA(-0.1503195f, -0.571807f, 0.066355f);
+constexpr float ALTURA_FLAMA_LOCAL_VELA = 9.5f; // Centro aproximado de la llama OBJ.
+
 // Emisor de proyectiles: OBJ, MTL y textura original en models/Mariachi/.
 // Cada particula utiliza el mismo OBJ de bala.
 // La malla se carga una sola vez; cada proyectil tiene posicion, velocidad
@@ -209,6 +249,12 @@ double proximoRegistroMando = 0.0;
 Shader shaderSkybox;
 Shader shaderIluminacion;
 Shader shaderColision; // Dibuja colisionadores al pulsar C.
+Shader shaderProfundidad;  // Pase de profundidad desde la luz (shadow mapping).
+GLuint framebufferSombras = 0;
+GLuint texturaProfundidadSombras = 0;
+bool sombrasDisponibles = false; // Unicamente refleja si la GPU preparo el framebuffer.
+glm::mat4 matrizLuz(1.0f);
+
 Box cajaColision;
 Sphere esferaColision(12, 12);
 bool mostrarColisionadores = false;
@@ -219,6 +265,8 @@ Terrain terreno(-1, -1, TAMANO_TERRENO, 32.0f,
                 "../Textures/heightmap_cementerio_alineado_blendmap.png");
 Model barda;
 bool bardaCargada = false;
+Model modeloVela;
+bool velaCargada = false;
 Model modeloBala;
 bool balaCargada = false;
 // Datos en coordenadas OBJ reales: X es el eje longitudinal de la bala.
@@ -335,6 +383,21 @@ const std::array<InstanciaDecorativa, 10> decoraciones = {{
     {3,  49.0f,  92.0f, -12.0f, 0.95f}
 }};
 
+// Cuatro velas: una en cada una de cuatro zonas de tierra removida del
+// blendmap (canal azul), junto a una sepultura. Se evitan el sendero rojo y
+// el centro de las lapidas. Coordenadas X/Z en unidades del terreno.
+const std::array<glm::vec2, 4> POSICIONES_VELAS = {{{50.0f, -67.0f},
+                                                   {-90.0f, -50.0f},
+                                                   {-89.0f,  84.0f},
+                                                   { 31.0f,  87.0f}}};
+// Los seis parches azules del blendmap son reales; se iluminan solo cuatro
+// zonas para conservar el rendimiento y evitar una escena sobrecargada.
+glm::vec3 posicionFlamaVela(const glm::vec2& centro) {
+    const float suelo = terreno.getHeightTerrain(centro.x, centro.y);
+    const float altura = (ALTURA_FLAMA_LOCAL_VELA - APOYO_VELA.y) * ESCALA_VELA;
+    return glm::vec3(centro.x, suelo + altura, centro.y);
+}
+
 enum class FaseMomia { Levantarse, Perseguir, Atacar, Reaccionar, Morir };
 struct EstadoMomia {
     glm::vec2 posicion = glm::vec2(0.0f);
@@ -342,6 +405,8 @@ struct EstadoMomia {
     float giroY = 0.0f;
     bool inicializada = false;
     bool obstaculoAnterior = false;
+    // Segundos sin avanzar: evita disparar el loop cuando esta trabada.
+    float segundosSinAvanzar = 1.0f;
     FaseMomia fase = FaseMomia::Levantarse;
     float tiempoFase = 0.0f;
     bool golpeRegistrado = false;
@@ -375,9 +440,420 @@ void actualizarTituloPartida() {
     glfwSetWindowTitle(ventana, titulo.c_str());
 }
 
+
+// -----------------------------------------------------------------------------
+// AUDIO ESPACIAL OPENAL (WAV PCM16 MONO)
+// Cada fuente pertenece a un emisor del mundo: revolver o una momia concreta.
+// Los WAV mono se incluyen en Sounds/; los originales estereo no se modifican.
+// Si no hay dispositivo de audio, el juego continua sin interrumpirse.
+// -----------------------------------------------------------------------------
+namespace AudioEspacial {
+// Carga tardia de OpenAL: evita el cierre de Windows antes de main()
+// cuando falta OpenAL32.dll (0xC0000135). Sin la DLL, el juego abre sin audio.
+struct APIOpenAL {
+#if defined(_WIN32)
+    HMODULE biblioteca = nullptr;
+#endif
+    decltype(&::alcOpenDevice) alcOpenDevice = nullptr;
+    decltype(&::alcCreateContext) alcCreateContext = nullptr;
+    decltype(&::alcMakeContextCurrent) alcMakeContextCurrent = nullptr;
+    decltype(&::alcDestroyContext) alcDestroyContext = nullptr;
+    decltype(&::alcCloseDevice) alcCloseDevice = nullptr;
+    decltype(&::alGenBuffers) alGenBuffers = nullptr;
+    decltype(&::alBufferData) alBufferData = nullptr;
+    decltype(&::alGetError) alGetError = nullptr;
+    decltype(&::alDeleteBuffers) alDeleteBuffers = nullptr;
+    decltype(&::alGenSources) alGenSources = nullptr;
+    decltype(&::alSourcei) alSourcei = nullptr;
+    decltype(&::alSourcef) alSourcef = nullptr;
+    decltype(&::alSource3f) alSource3f = nullptr;
+    decltype(&::alDistanceModel) alDistanceModel = nullptr;
+    decltype(&::alListenerf) alListenerf = nullptr;
+    decltype(&::alSourceStop) alSourceStop = nullptr;
+    decltype(&::alSourcePlay) alSourcePlay = nullptr;
+    decltype(&::alGetSourcei) alGetSourcei = nullptr;
+    decltype(&::alListener3f) alListener3f = nullptr;
+    decltype(&::alListenerfv) alListenerfv = nullptr;
+    decltype(&::alSourcePause) alSourcePause = nullptr;
+    decltype(&::alDeleteSources) alDeleteSources = nullptr;
+
+    bool cargar() {
+#if defined(_WIN32)
+        if (biblioteca) return true;
+        // OpenAL Soft / implementaciones de OpenAL para Windows.
+        biblioteca = LoadLibraryA("OpenAL32.dll");
+        if (!biblioteca) biblioteca = LoadLibraryA("libopenal-1.dll");
+        if (!biblioteca) {
+            std::cerr << "[OpenAL] AVISO: no se encontro OpenAL32.dll ni libopenal-1.dll.\n"
+                      << "[OpenAL] El juego continuara SIN AUDIO; copia una DLL x64 compatible a bin/.\n";
+            return false;
+        }
+#define CARGAR_SIMBOLO(nombre) do { \
+    nombre = reinterpret_cast<decltype(nombre)>(GetProcAddress(biblioteca, #nombre)); \
+    if (!nombre) { \
+        std::cerr << "[OpenAL] Falta la funcion " #nombre " en la DLL.\n"; \
+        descargar(); \
+        return false; \
+    } \
+} while (false)
+        CARGAR_SIMBOLO(alcOpenDevice);
+        CARGAR_SIMBOLO(alcCreateContext);
+        CARGAR_SIMBOLO(alcMakeContextCurrent);
+        CARGAR_SIMBOLO(alcDestroyContext);
+        CARGAR_SIMBOLO(alcCloseDevice);
+        CARGAR_SIMBOLO(alGenBuffers);
+        CARGAR_SIMBOLO(alBufferData);
+        CARGAR_SIMBOLO(alGetError);
+        CARGAR_SIMBOLO(alDeleteBuffers);
+        CARGAR_SIMBOLO(alGenSources);
+        CARGAR_SIMBOLO(alSourcei);
+        CARGAR_SIMBOLO(alSourcef);
+        CARGAR_SIMBOLO(alSource3f);
+        CARGAR_SIMBOLO(alDistanceModel);
+        CARGAR_SIMBOLO(alListenerf);
+        CARGAR_SIMBOLO(alSourceStop);
+        CARGAR_SIMBOLO(alSourcePlay);
+        CARGAR_SIMBOLO(alGetSourcei);
+        CARGAR_SIMBOLO(alListener3f);
+        CARGAR_SIMBOLO(alListenerfv);
+        CARGAR_SIMBOLO(alSourcePause);
+        CARGAR_SIMBOLO(alDeleteSources);
+#undef CARGAR_SIMBOLO
+#else
+        // El proyecto se distribuye en Windows; se conserva compilacion
+        // con OpenAL instalado para comprobaciones en otros sistemas.
+        alcOpenDevice = &::alcOpenDevice;
+        alcCreateContext = &::alcCreateContext;
+        alcMakeContextCurrent = &::alcMakeContextCurrent;
+        alcDestroyContext = &::alcDestroyContext;
+        alcCloseDevice = &::alcCloseDevice;
+        alGenBuffers = &::alGenBuffers;
+        alBufferData = &::alBufferData;
+        alGetError = &::alGetError;
+        alDeleteBuffers = &::alDeleteBuffers;
+        alGenSources = &::alGenSources;
+        alSourcei = &::alSourcei;
+        alSourcef = &::alSourcef;
+        alSource3f = &::alSource3f;
+        alDistanceModel = &::alDistanceModel;
+        alListenerf = &::alListenerf;
+        alSourceStop = &::alSourceStop;
+        alSourcePlay = &::alSourcePlay;
+        alGetSourcei = &::alGetSourcei;
+        alListener3f = &::alListener3f;
+        alListenerfv = &::alListenerfv;
+        alSourcePause = &::alSourcePause;
+        alDeleteSources = &::alDeleteSources;
+#endif
+        std::cout << "[OpenAL] Biblioteca de audio cargada correctamente.\n";
+        return true;
+    }
+    void descargar() {
+#if defined(_WIN32)
+        if (biblioteca) { FreeLibrary(biblioteca); biblioteca = nullptr; }
+#endif
+        alcOpenDevice = nullptr;
+        alcCreateContext = nullptr;
+        alcMakeContextCurrent = nullptr;
+        alcDestroyContext = nullptr;
+        alcCloseDevice = nullptr;
+        alGenBuffers = nullptr;
+        alBufferData = nullptr;
+        alGetError = nullptr;
+        alDeleteBuffers = nullptr;
+        alGenSources = nullptr;
+        alSourcei = nullptr;
+        alSourcef = nullptr;
+        alSource3f = nullptr;
+        alDistanceModel = nullptr;
+        alListenerf = nullptr;
+        alSourceStop = nullptr;
+        alSourcePlay = nullptr;
+        alGetSourcei = nullptr;
+        alListener3f = nullptr;
+        alListenerfv = nullptr;
+        alSourcePause = nullptr;
+        alDeleteSources = nullptr;
+    }
+};
+APIOpenAL api;
+
+ALCdevice* dispositivo = nullptr;
+ALCcontext* contexto = nullptr;
+ALuint bufferDisparo = 0;
+ALuint bufferAtaque = 0;
+ALuint bufferLamento = 0;
+ALuint bufferAndar = 0;
+constexpr size_t MAX_FUENTES_DISPARO = 8;
+std::array<ALuint, MAX_FUENTES_DISPARO> fuentesDisparo{};
+std::array<ALuint, 7> fuentesAtaque{};
+std::array<ALuint, 7> fuentesLamento{};
+std::array<ALuint, 7> fuentesAndar{};
+size_t siguienteDisparo = 0;
+bool disponible = false;
+
+std::uint16_t leer16(std::istream& f) {
+    unsigned char b[2] = {};
+    if (!f.read(reinterpret_cast<char*>(b), 2)) return 0;
+    return static_cast<std::uint16_t>(b[0] | (b[1] << 8));
+}
+std::uint32_t leer32(std::istream& f) {
+    unsigned char b[4] = {};
+    if (!f.read(reinterpret_cast<char*>(b), 4)) return 0;
+    return static_cast<std::uint32_t>(b[0]) |
+           (static_cast<std::uint32_t>(b[1]) << 8) |
+           (static_cast<std::uint32_t>(b[2]) << 16) |
+           (static_cast<std::uint32_t>(b[3]) << 24);
+}
+ALuint cargarWavMono16(const char* ruta) {
+    std::ifstream f(ruta, std::ios::binary);
+    if (!f) { std::cerr << "[OpenAL] Falta: " << ruta << '\n'; return 0; }
+    char riff[4] = {}, wave[4] = {};
+    f.read(riff, 4);
+    leer32(f); // tamano global del archivo RIFF
+    f.read(wave, 4);
+    if (std::memcmp(riff, "RIFF", 4) != 0 || std::memcmp(wave, "WAVE", 4) != 0) {
+        std::cerr << "[OpenAL] WAV no valido: " << ruta << '\n'; return 0;
+    }
+    std::uint16_t formato = 0, canales = 0, bits = 0;
+    std::uint32_t frecuencia = 0;
+    std::vector<char> muestras;
+    // WAV puede incorporar metadatos y chunks entre fmt y data.
+    while (f) {
+        char etiqueta[4] = {};
+        if (!f.read(etiqueta, 4)) break;
+        const std::uint32_t tamano = leer32(f);
+        if (!f || tamano > 64u * 1024u * 1024u) break;
+        if (std::memcmp(etiqueta, "fmt ", 4) == 0 && tamano >= 16) {
+            formato = leer16(f);
+            canales = leer16(f);
+            frecuencia = leer32(f);
+            leer32(f); // bytes/segundo
+            leer16(f); // alineacion de bloque
+            bits = leer16(f);
+            f.seekg(static_cast<std::streamoff>(tamano - 16), std::ios::cur);
+        } else if (std::memcmp(etiqueta, "data", 4) == 0) {
+            muestras.resize(tamano);
+            if (!f.read(muestras.data(), static_cast<std::streamsize>(tamano))) {
+                muestras.clear(); break;
+            }
+        } else {
+            f.seekg(static_cast<std::streamoff>(tamano), std::ios::cur);
+        }
+        if (tamano & 1u) f.seekg(1, std::ios::cur); // padding RIFF
+    }
+    if (formato != 1 || canales != 1 || bits != 16 || frecuencia == 0 ||
+        muestras.empty() || muestras.size() % 2 != 0) {
+        std::cerr << "[OpenAL] Se requiere WAV PCM16 MONO: " << ruta << '\n';
+        return 0;
+    }
+    ALuint buffer = 0;
+    api.alGenBuffers(1, &buffer);
+    if (!buffer) return 0;
+    api.alBufferData(buffer, AL_FORMAT_MONO16, muestras.data(),
+                 static_cast<ALsizei>(muestras.size()), static_cast<ALsizei>(frecuencia));
+    if (api.alGetError() != AL_NO_ERROR) {
+        api.alDeleteBuffers(1, &buffer);
+        std::cerr << "[OpenAL] No se pudo crear buffer para: " << ruta << '\n';
+        return 0;
+    }
+    std::cout << "[OpenAL] Cargado " << ruta << " (" << frecuencia << " Hz, mono)\n";
+    return buffer;
+}
+
+template <size_t N>
+void crearFuentes(std::array<ALuint, N>& fuentes, ALuint buffer,
+                  float volumen, float distanciaReferencia, float alcance) {
+    if (!buffer) return;
+    api.alGenSources(static_cast<ALsizei>(N), fuentes.data());
+    for (ALuint fuente : fuentes) {
+        if (!fuente) continue;
+        api.alSourcei(fuente, AL_BUFFER, static_cast<ALint>(buffer));
+        api.alSourcei(fuente, AL_SOURCE_RELATIVE, AL_FALSE);
+        api.alSourcei(fuente, AL_LOOPING, AL_FALSE);
+        api.alSourcef(fuente, AL_GAIN, volumen);
+        api.alSourcef(fuente, AL_REFERENCE_DISTANCE, distanciaReferencia);
+        api.alSourcef(fuente, AL_MAX_DISTANCE, alcance);
+        api.alSourcef(fuente, AL_ROLLOFF_FACTOR, 1.0f);
+        api.alSource3f(fuente, AL_VELOCITY, 0.0f, 0.0f, 0.0f);
+    }
+}
+
+void inicializar() {
+    if (!api.cargar()) return;
+    dispositivo = api.alcOpenDevice(nullptr); // dispositivo predeterminado de Windows
+    if (!dispositivo) {
+        std::cerr << "[OpenAL] Sin dispositivo de audio; el juego seguira sin sonido.\n";
+        api.descargar();
+        return;
+    }
+    contexto = api.alcCreateContext(dispositivo, nullptr);
+    if (!contexto || !api.alcMakeContextCurrent(contexto)) {
+        std::cerr << "[OpenAL] No se pudo activar el contexto.\n";
+        if (contexto) { api.alcDestroyContext(contexto); contexto = nullptr; }
+        api.alcCloseDevice(dispositivo); dispositivo = nullptr;
+        api.descargar();
+        return;
+    }
+    // Atenuacion espacial lineal: el sonido se vuelve inaudible al llegar a AL_MAX_DISTANCE.
+    // Con AL_INVERSE_DISTANCE_CLAMPED se seguia escuchando incluso muy lejos.
+    api.alDistanceModel(AL_LINEAR_DISTANCE_CLAMPED);
+    api.alListenerf(AL_GAIN, 1.0f);
+    bufferDisparo = cargarWavMono16("../Sounds/Sonido_bala_mono.wav");
+    bufferAtaque = cargarWavMono16("../Sounds/ataque_momia_mono.wav");
+    bufferLamento = cargarWavMono16("../Sounds/lamento_momia_mono.wav");
+    bufferAndar = cargarWavMono16("../Sounds/andar_momia_loop_mono.wav");
+    crearFuentes(fuentesDisparo, bufferDisparo, 0.86f, 14.0f, 90.0f);
+    crearFuentes(fuentesAtaque, bufferAtaque, 0.95f, 11.0f, 45.0f);
+    crearFuentes(fuentesLamento, bufferLamento, 1.05f, 12.0f, 60.0f);
+    // Sonido de respiracion/arrastre mientras caminan, una fuente 3D por momia.
+    // Volumen discreto para que siete momias no opaquen disparos ni ataques.
+    crearFuentes(fuentesAndar, bufferAndar, 0.30f, 7.0f, 42.0f);
+    for (ALuint fuente : fuentesAndar)
+        if (fuente) api.alSourcei(fuente, AL_LOOPING, AL_TRUE);
+    disponible = bufferDisparo || bufferAtaque || bufferLamento || bufferAndar;
+    std::cout << "[OpenAL] Audio espacial " << (disponible ? "ACTIVO" : "SIN ARCHIVOS")
+              << "; listener sigue al mariachi, fuentes mono posicionales.\n";
+    if (bufferAndar)
+        std::cout << "[OpenAL] Andar momias: loop 3D por enemigo, solo mientras avanza.\n";
+}
+
+void lanzar(ALuint fuente, const glm::vec3& posicion) {
+    if (!disponible || !fuente) return;
+    api.alSourceStop(fuente); // una sola reproduccion por evento
+    api.alSource3f(fuente, AL_POSITION, posicion.x, posicion.y, posicion.z);
+    api.alSourcePlay(fuente);
+}
+
+void disparar(const glm::vec3& posicion) {
+    if (!bufferDisparo) return;
+    // Pool de fuentes: no se corta un disparo reciente al disparar de nuevo.
+    for (size_t intento=0; intento<fuentesDisparo.size(); ++intento) {
+        const size_t i = (siguienteDisparo + intento) % fuentesDisparo.size();
+        ALint estado = AL_STOPPED;
+        api.alGetSourcei(fuentesDisparo[i], AL_SOURCE_STATE, &estado);
+        if (estado != AL_PLAYING && estado != AL_PAUSED) {
+            lanzar(fuentesDisparo[i], posicion);
+            siguienteDisparo = (i + 1) % fuentesDisparo.size();
+            return;
+        }
+    }
+    // A velocidad extrema, reutilizar la fuente mas antigua.
+    lanzar(fuentesDisparo[siguienteDisparo], posicion);
+    siguienteDisparo = (siguienteDisparo + 1) % fuentesDisparo.size();
+}
+
+glm::vec3 posicionMundoMomia(const glm::vec2& xz) {
+    return glm::vec3(xz.x,
+        terreno.getHeightTerrain(xz.x, xz.y) + ALTURA_OBJETIVO_MOMIA * 0.50f,
+        xz.y);
+}
+void atacar(size_t indice, const glm::vec2& posicion) {
+    if (indice < fuentesAtaque.size() && bufferAtaque)
+        lanzar(fuentesAtaque[indice], posicionMundoMomia(posicion));
+}
+void morir(size_t indice, const glm::vec2& posicion) {
+    if (indice < fuentesLamento.size() && bufferLamento)
+        lanzar(fuentesLamento[indice], posicionMundoMomia(posicion));
+}
+void actualizar() {
+    if (!disponible) return;
+    // Listener a altura de la cabeza del protagonista; frente segun la camara TPS.
+    const glm::vec3 pos(mariachi.posicion.x,
+        terreno.getHeightTerrain(mariachi.posicion.x, mariachi.posicion.y) +
+            ALTURA_OBJETIVO_MARIACHI * 0.62f, mariachi.posicion.y);
+    api.alListener3f(AL_POSITION, pos.x, pos.y, pos.z);
+    const ALfloat orientacion[6] = {
+        -std::sin(anguloCamaraJuego), 0.0f, -std::cos(anguloCamaraJuego),
+        0.0f, 1.0f, 0.0f
+    };
+    api.alListenerfv(AL_ORIENTATION, orientacion);
+    api.alListener3f(AL_VELOCITY, 0.0f, 0.0f, 0.0f);
+    for (size_t i=0; i<estadosMomias.size(); ++i) {
+        if (!estadosMomias[i].inicializada) continue;
+        const glm::vec3 p = posicionMundoMomia(estadosMomias[i].posicion);
+        if (fuentesAtaque[i]) api.alSource3f(fuentesAtaque[i], AL_POSITION, p.x, p.y, p.z);
+        if (fuentesLamento[i]) api.alSource3f(fuentesLamento[i], AL_POSITION, p.x, p.y, p.z);
+        if (fuentesAndar[i]) {
+            api.alSource3f(fuentesAndar[i], AL_POSITION, p.x, p.y, p.z);
+            // La pausa se gestiona con alSourcePause/alSourcePlay; no detenerla
+            // ni reiniciarla durante el menu de pausa.
+            if (estadoPartida == EstadoPartida::Pausa) continue;
+            const bool enJuego = estadoPartida == EstadoPartida::Jugando ||
+                                 estadoPartida == EstadoPartida::Transicion;
+            const bool caminando = enJuego && mostrarMomias &&
+                estadosMomias[i].fase == FaseMomia::Perseguir &&
+                estadosMomias[i].segundosSinAvanzar < 0.23f;
+            ALint estadoFuente = AL_STOPPED;
+            api.alGetSourcei(fuentesAndar[i], AL_SOURCE_STATE, &estadoFuente);
+            if (caminando && estadoFuente != AL_PLAYING) {
+                api.alSourcePlay(fuentesAndar[i]);
+            } else if (!caminando &&
+                       (estadoFuente == AL_PLAYING || estadoFuente == AL_PAUSED)) {
+                api.alSourceStop(fuentesAndar[i]);
+            }
+        }
+    }
+    // Fuentes inactivas tras una oleada: impedir que continue un sonido viejo.
+    if (estadoPartida != EstadoPartida::Pausa)
+        for (size_t i=0; i<estadosMomias.size(); ++i)
+            if (!estadosMomias[i].inicializada && fuentesAndar[i])
+                api.alSourceStop(fuentesAndar[i]);
+}
+template <size_t N>
+void operarFuentes(const std::array<ALuint,N>& fuentes, int operacion) {
+    for (ALuint fuente : fuentes) {
+        if (!fuente) continue;
+        ALint estado = AL_STOPPED;
+        api.alGetSourcei(fuente, AL_SOURCE_STATE, &estado);
+        if (operacion==0) api.alSourceStop(fuente);
+        if (operacion==1 && estado==AL_PLAYING) api.alSourcePause(fuente);
+        if (operacion==2 && estado==AL_PAUSED) api.alSourcePlay(fuente);
+    }
+}
+void operar(int op) {
+    if (!disponible) return;
+    operarFuentes(fuentesDisparo, op);
+    operarFuentes(fuentesAtaque, op);
+    operarFuentes(fuentesLamento, op);
+    operarFuentes(fuentesAndar, op);
+}
+void detenerTodo() { operar(0); }
+void pausar() { operar(1); }
+void reanudar() { operar(2); }
+
+void liberar() {
+    if (!contexto) { api.descargar(); return; }
+    detenerTodo();
+    api.alDeleteSources(static_cast<ALsizei>(fuentesDisparo.size()), fuentesDisparo.data());
+    api.alDeleteSources(static_cast<ALsizei>(fuentesAtaque.size()), fuentesAtaque.data());
+    api.alDeleteSources(static_cast<ALsizei>(fuentesLamento.size()), fuentesLamento.data());
+    api.alDeleteSources(static_cast<ALsizei>(fuentesAndar.size()), fuentesAndar.data());
+    if (bufferDisparo) api.alDeleteBuffers(1, &bufferDisparo);
+    if (bufferAtaque) api.alDeleteBuffers(1, &bufferAtaque);
+    if (bufferLamento) api.alDeleteBuffers(1, &bufferLamento);
+    if (bufferAndar) api.alDeleteBuffers(1, &bufferAndar);
+    api.alcMakeContextCurrent(nullptr);
+    api.alcDestroyContext(contexto);
+    api.alcCloseDevice(dispositivo);
+    contexto = nullptr; dispositivo = nullptr; disponible = false;
+    api.descargar();
+}
+} // namespace AudioEspacial
+
 void cambiarFaseMomia(EstadoMomia& estado, FaseMomia nueva) {
+    // Lamento una sola vez al entrar en el estado Morir, no en cada frame.
+    if (nueva == FaseMomia::Morir && estado.fase != FaseMomia::Morir) {
+        for (size_t i=0; i<estadosMomias.size(); ++i) {
+            if (&estado == &estadosMomias[i]) {
+                AudioEspacial::morir(i, estado.posicion);
+                break;
+            }
+        }
+    }
     estado.fase = nueva;
     estado.tiempoFase = 0.0f;
+    estado.segundosSinAvanzar = 1.0f;
     estado.golpeRegistrado = false;
 }
 
@@ -441,15 +917,15 @@ const GLenum carasSkybox[6] = {
     GL_TEXTURE_CUBE_MAP_NEGATIVE_Z
 };
 
-// Skybox temporal original. Sustituir por las seis caras de "montes y cactus"
-// cuando esten dentro de Textures/Skybox (ver instrucciones de entrega).
+// Cubemap nocturno NUEVO (seis caras, luna, montanas, cactus y estrellas).
+// GL: +X, -X, +Y, -Y, +Z, -Z. Cada PNG es RGB de 768x768.
 const std::string imagenesSkybox[6] = {
-    "../Textures/mp_bloodvalley/blood-valley_ft.tga",
-    "../Textures/mp_bloodvalley/blood-valley_bk.tga",
-    "../Textures/mp_bloodvalley/blood-valley_up.tga",
-    "../Textures/mp_bloodvalley/blood-valley_dn.tga",
-    "../Textures/mp_bloodvalley/blood-valley_rt.tga",
-    "../Textures/mp_bloodvalley/blood-valley_lf.tga"
+    "../Textures/skybox_nocturno_luna/noche_lunar_ft.png",
+    "../Textures/skybox_nocturno_luna/noche_lunar_bk.png",
+    "../Textures/skybox_nocturno_luna/noche_lunar_up.png",
+    "../Textures/skybox_nocturno_luna/noche_lunar_dn.png",
+    "../Textures/skybox_nocturno_luna/noche_lunar_rt.png",
+    "../Textures/skybox_nocturno_luna/noche_lunar_lf.png"
 };
 
 void redimensionar(GLFWwindow*, int nuevoAncho, int nuevoAlto) {
@@ -1281,6 +1757,8 @@ void cargarSkybox() {
             glTexImage2D(carasSkybox[i], 0, formato,
                          imagen.getWidth(), imagen.getHeight(), 0,
                          formato, GL_UNSIGNED_BYTE, imagen.getData());
+            std::cout << "[Skybox nocturno] Cara " << (i+1) << "/6 cargada: "
+                      << imagenesSkybox[i] << '\n';
             imagen.freeImage();
         } else {
             std::cerr << "No se pudo cargar cara del skybox: " << imagenesSkybox[i] << '\n';
@@ -1302,6 +1780,46 @@ void actualizarMariachi(float dt);
 void dibujarMariachi();
 glm::mat4 calcularVistaActual();
 void dibujarColisionadores(const glm::mat4& vista, const glm::mat4& proyeccion);
+
+bool inicializarSombras() {
+    // Mapa 2048^2 de profundidad 24 bits para un escenario de 300 unidades.
+    glGenFramebuffers(1, &framebufferSombras);
+    glGenTextures(1, &texturaProfundidadSombras);
+    glBindTexture(GL_TEXTURE_2D, texturaProfundidadSombras);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24,
+                 RESOLUCION_SOMBRAS, RESOLUCION_SOMBRAS, 0,
+                 GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, nullptr);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER);
+    const GLfloat borde[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    glTexParameterfv(GL_TEXTURE_2D, GL_TEXTURE_BORDER_COLOR, borde);
+    glBindFramebuffer(GL_FRAMEBUFFER, framebufferSombras);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
+                           GL_TEXTURE_2D, texturaProfundidadSombras, 0);
+    glDrawBuffer(GL_NONE);
+    glReadBuffer(GL_NONE);
+    const GLenum estado = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    if (estado != GL_FRAMEBUFFER_COMPLETE) {
+        std::cerr << "[Shadow mapping] ERROR: framebuffer incompleto (" << estado
+                  << "). Las sombras obligatorias no estan disponibles en esta GPU.\n";
+        return false;
+    }
+    // Mantener EXACTAMENTE la misma direccion para iluminar y proyectar.
+    // Enfoque oblicuo: las lapidas proyectan sombras observables en el suelo.
+    const glm::mat4 vistaLuz = glm::lookAt(-DIRECCION_LUZ_LUNAR * 285.0f,
+                                           glm::vec3(0.0f, 0.0f, 0.0f),
+                                           glm::vec3(0.0f, 1.0f, 0.0f));
+    const glm::mat4 proyeccionLuz = glm::ortho(-218.0f, 218.0f,
+                                               -218.0f, 218.0f,
+                                                 1.0f, 630.0f);
+    matrizLuz = proyeccionLuz * vistaLuz;
+    std::cout << "[Shadow mapping] Mapa 2048x2048 listo; luz lunar oblicua.\n";
+    return true;
+}
 
 bool inicializar() {
     if (!glfwInit()) {
@@ -1344,6 +1862,28 @@ bool inicializar() {
     shaderIluminacion.initialize("../Shaders/iluminacion_textura_animation.vs",
                                  "../Shaders/multipleLights.fs");
     shaderColision.initialize("../Shaders/colorShader.vs", "../Shaders/colorShader.fs");
+    shaderProfundidad.initialize("../Shaders/shadow_mapping_depth.vs",
+                                 "../Shaders/shadow_mapping_depth.fs");
+    // El main por si solo NO modifica el shader externo. Detectar el caso
+    // silencioso en el que se instalo el CPP pero no los archivos de Shaders.
+    const bool shaderNieblaListo =
+        shaderIluminacion.getUniformLocation("usarNiebla") >= 0 &&
+        shaderIluminacion.getUniformLocation("nieblaColor") >= 0 &&
+        shaderIluminacion.getUniformLocation("nieblaAlturaBase") >= 0 &&
+        shaderIluminacion.getUniformLocation("nieblaAlturaTope") >= 0;
+    const bool shaderSombrasListo =
+        shaderIluminacion.getUniformLocation("shadowMap") >= 0 &&
+        shaderIluminacion.getUniformLocation("lightSpaceMatrix") >= 0;
+    if (!shaderNieblaListo || !shaderSombrasListo) {
+        std::cerr << "\n[ERROR EFECTOS] El shader ../Shaders/multipleLights.fs "
+                     "no contiene los uniforms de niebla y sombras.\n"
+                     "  COPIA TODOS los archivos de la carpeta Shaders/ del ZIP "
+                     "a D:/Proyecto_CGA_VJ/Shaders/.\n"
+                     "  No basta con reemplazar main.cpp.\n\n";
+    } else {
+        std::cout << "[Shaders] NIEBLA y SHADOW MAP: uniforms verificados.\n";
+    }
+    sombrasDisponibles = inicializarSombras();
     cajaColision.init();
     cajaColision.setShader(&shaderColision);
     cajaColision.setColor(glm::vec4(0.9f, 0.25f, 0.15f, 1.0f));
@@ -1404,6 +1944,25 @@ bool inicializar() {
         decoracionCargada[i] = !modelosDecoracion[i].getMeshes().empty();
         if (!decoracionCargada[i])
             std::cerr << "Error al importar modelo: " << ruta << '\n';
+    }
+
+    // Modelo de vela cargado UNA sola vez; materiales y texturas relativos
+    // a models/Vela/ (igual que las lapidas). Si falta el OBJ, se omiten
+    // tambien las cuatro luces para evitar iluminacion sin fuente visible.
+    std::ifstream archivoVela(RUTA_VELA, std::ios::binary);
+    if (archivoVela.good()) {
+        archivoVela.close();
+        modeloVela.loadModel(RUTA_VELA);
+        modeloVela.setShader(&shaderIluminacion);
+        velaCargada = !modeloVela.getMeshes().empty();
+        if (velaCargada)
+            std::cout << "[Velas] Modelo cargado una vez: " << RUTA_VELA
+                      << "; cuatro instancias en zonas de tierra removida.\n";
+        else
+            std::cerr << "[Velas] Error al importar la geometria de vela.obj.\n";
+    } else {
+        std::cerr << "[Velas] No se encontro " << RUTA_VELA
+                  << ". Incluye vela.obj, vela.mtl y las texturas en models/Vela/.\n";
     }
 
     // La bala original mide apenas 0.015 unidades sobre X y esta fuera
@@ -1506,6 +2065,8 @@ bool inicializar() {
     }
 
     posicionInicialMariachi = mariachi.posicion;
+    // Inicializacion de OpenAL al final de la carga; sin audio la partida continua.
+    AudioEspacial::inicializar();
     // Iniciamos en un menu de texto; la primera oleada queda lista pero congelada.
     estadoPartida = EstadoPartida::MenuPrincipal;
     opcionMenu = 0;
@@ -1524,6 +2085,10 @@ bool inicializar() {
     std::cout << "[IA] Las momias se levantan, persiguen, golpean y descuentan "
                  << DANO_PUNETAZO << " HP por golpe. B=Hit manual, N=Dying manual, R=reinicio.\n";
     std::cout << "[Oleadas] Tres rondas: 3, 5 y 7 momias. R reinicia desde la primera.\n";
+    std::cout << "[Audio] WAV mono / sonido 3D: revolver, ataque y muerte de momias.\n";
+    std::cout << "[Graficos] Cielo nocturno azul, iluminacion lunar fria; "
+                 "neblina baja y shadow mapping 2048.\n"
+                 "[Graficos] Cuatro luces puntuales calidas en cuatro velas (si el OBJ esta presente).\n";
     std::cout << "Controles: WASD (mariachi), clic izquierdo+arrastrar (camara), "
                  "F (camara libre/tercera persona), ESPACIO (disparo con bala), "
                  "K (muerte de prueba), R (reiniciar), H (ocultar mariachi), "
@@ -1536,20 +2101,51 @@ bool inicializar() {
 
 void configurarIluminacion() {
     shaderIluminacion.setVectorFloat3("viewPos", glm::value_ptr(posicionCamaraDibujo));
-    // Luz de verificacion con canales RGB neutros (sin tinte azul artificial).
-    // Luz temporal neutra: los valores originales eran muy azules
-    // (ambient 0.19/0.21/0.29, diffuse 0.35/0.38/0.53).
-    // Asi verificamos los colores reales del suelo antes del skybox nocturno final.
+    // Niebla de ALTURA solo sobre la geometria; el skybox queda intacto.
+    shaderIluminacion.setInt("usarNiebla", 1);
+    shaderIluminacion.setFloat("nieblaInicio", NIEBLA_INICIO);
+    shaderIluminacion.setFloat("nieblaFin", NIEBLA_FIN);
+    shaderIluminacion.setFloat("nieblaIntensidad", NIEBLA_INTENSIDAD);
+    shaderIluminacion.setFloat("nieblaAlturaBase", NIEBLA_ALTURA_BASE);
+    shaderIluminacion.setFloat("nieblaAlturaTope", NIEBLA_ALTURA_TOPE);
+    shaderIluminacion.setVectorFloat3("nieblaColor", glm::value_ptr(COLOR_BRUMA));
+    shaderIluminacion.setInt("usarSombras", sombrasDisponibles ? 1 : 0);
+    shaderIluminacion.setInt("shadowMap", 6);
+    shaderIluminacion.setMatrix4("lightSpaceMatrix", 1, GL_FALSE,
+                                 glm::value_ptr(matrizLuz));
+
+    // Luz de luna azul fria y moderada: la geometria sigue legible.
+    // Misma direccion que el mapa de sombras para no desalinearlo.
+    // La iluminacion lunar y el shadow mapping mantienen su configuracion.
     shaderIluminacion.setVectorFloat3("directionalLight.light.ambient",
-                                      glm::value_ptr(glm::vec3(0.28f, 0.28f, 0.28f)));
+                                      0.115f, 0.14f, 0.20f);
     shaderIluminacion.setVectorFloat3("directionalLight.light.diffuse",
-                                      glm::value_ptr(glm::vec3(0.42f, 0.42f, 0.42f)));
+                                      0.48f, 0.58f, 0.75f);
     shaderIluminacion.setVectorFloat3("directionalLight.light.specular",
-                                      glm::value_ptr(glm::vec3(0.23f, 0.23f, 0.23f)));
+                                      0.16f, 0.21f, 0.30f);
     shaderIluminacion.setVectorFloat3("directionalLight.direction",
-                                      glm::value_ptr(glm::vec3(-0.6f, -1.0f, -0.4f)));
-    // Sin faroles academicos ni faros del Lamborghini.
-    shaderIluminacion.setInt("pointLightCount", 0);
+                                      glm::value_ptr(DIRECCION_LUZ_LUNAR));
+    // Solo 4 luces puntuales de la practica multipleLights; la primera luz
+    // es direccional y ya se encarga de las sombras del cementerio.
+    shaderIluminacion.setInt("pointLightCount",
+                              velaCargada ? static_cast<int>(POSICIONES_VELAS.size()) : 0);
+    if (velaCargada) {
+        for (size_t i = 0; i < POSICIONES_VELAS.size(); ++i) {
+            const glm::vec3 luz = posicionFlamaVela(POSICIONES_VELAS[i]);
+            const std::string prefijo = "pointLights[" + std::to_string(i) + "].";
+            shaderIluminacion.setVectorFloat3(prefijo + "position", glm::value_ptr(luz));
+            // Anaranjado visible sobre cera/tierra, no ilumina todo el mapa.
+            shaderIluminacion.setVectorFloat3(prefijo + "light.ambient",
+                                              0.012f, 0.005f, 0.001f);
+            shaderIluminacion.setVectorFloat3(prefijo + "light.diffuse",
+                                              1.22f, 0.63f, 0.22f);
+            shaderIluminacion.setVectorFloat3(prefijo + "light.specular",
+                                              0.48f, 0.27f, 0.10f);
+            shaderIluminacion.setFloat(prefijo + "constant", 1.0f);
+            shaderIluminacion.setFloat(prefijo + "linear", 0.14f);
+            shaderIluminacion.setFloat(prefijo + "quadratic", 0.028f);
+        }
+    }
     shaderIluminacion.setInt("spotLightCount", 0);
     shaderIluminacion.setInt("activarFaroDerecho", 0);
     shaderIluminacion.setInt("texture1", 0);
@@ -2043,6 +2639,8 @@ void emitirBalaMariachi() {
         bala.velocidad = glm::normalize(frenteArma) * VELOCIDAD_BALA;
         bala.tiempoVida = VIDA_BALA_SEGUNDOS;
         bala.activa = true;
+        // Posicion real del sonido: boca animada del revolver.
+        AudioEspacial::disparar(salida);
         return;
     }
     // Si se ocupan todas las particulas, se omite este disparo.
@@ -2414,6 +3012,7 @@ void inicializarEstadosMomias() {
 
 void reiniciarPartidaCompleta() {
     if (!mariachiCargado) return;
+    AudioEspacial::detenerTodo();
     mariachi = EstadoMariachi{};
     mariachi.posicion = posicionInicialMariachi;
     for (auto& bala : balas) bala = ParticulaBala{};
@@ -2430,6 +3029,7 @@ void reiniciarPartidaCompleta() {
 }
 
 void mostrarMenuPrincipal() {
+    AudioEspacial::detenerTodo();
     estadoPartida = EstadoPartida::MenuPrincipal;
     opcionMenu = 0;
     apuntando = false;
@@ -2438,11 +3038,13 @@ void mostrarMenuPrincipal() {
 
 void alternarPausa() {
     if (estadoPartida == EstadoPartida::Pausa) {
+        AudioEspacial::reanudar();
         estadoPartida = faseAntesDePausa;
         opcionMenu = 0;
     } else if (estadoPartida == EstadoPartida::Jugando ||
                estadoPartida == EstadoPartida::Transicion) {
         faseAntesDePausa = estadoPartida;
+        AudioEspacial::pausar();
         estadoPartida = EstadoPartida::Pausa;
         opcionMenu = 0;
         apuntando = false;
@@ -2550,6 +3152,8 @@ void actualizarMomias(float dt) {
     for (size_t i = 0; i < estadosMomias.size(); ++i) {
         auto& estado = estadosMomias[i];
         if (!estado.inicializada) continue;
+        // Se considera caminar solo si cambia su posicion en persecucion.
+        estado.segundosSinAvanzar = std::min(1.0f, estado.segundosSinAvanzar + dt);
         estado.tiempoFase += dt;
         if (estado.tiempoFase < 0.0f) continue;
         if (estado.fase == FaseMomia::Morir) continue;
@@ -2595,15 +3199,16 @@ void actualizarMomias(float dt) {
                 }
             }
             if (estado.tiempoFase >= DURACION_PUNCH - 0.05f) {
-                cambiarFaseMomia(estado,
-                    distancia <= RANGO_ATAQUE_MOMIA && !mariachi.muerto
-                    ? FaseMomia::Atacar : FaseMomia::Perseguir);
+                const bool otroAtaque = distancia <= RANGO_ATAQUE_MOMIA && !mariachi.muerto;
+                cambiarFaseMomia(estado, otroAtaque ? FaseMomia::Atacar : FaseMomia::Perseguir);
+                if (otroAtaque) AudioEspacial::atacar(i, estado.posicion);
             }
             continue;
         }
 
         if (distancia <= RANGO_ATAQUE_MOMIA && animacionExtraDisponible[1]) {
             cambiarFaseMomia(estado, FaseMomia::Atacar);
+            AudioEspacial::atacar(i, estado.posicion);
             continue;
         }
         if (distancia >= RANGO_DETECCION_MOMIA) continue;
@@ -2629,6 +3234,7 @@ void actualizarMomias(float dt) {
         const glm::vec2 candidato = estado.posicion + direccion * paso;
         if (lugarLibre(candidato)) {
             estado.posicion = candidato;
+            estado.segundosSinAvanzar = 0.0f;
             estado.obstaculoAnterior = false;
             continue;
         }
@@ -2660,6 +3266,7 @@ void actualizarMomias(float dt) {
         }
         if (mejorDistancia < distancia) {
             estado.posicion = mejor;
+            estado.segundosSinAvanzar = 0.0f;
             estado.obstaculoAnterior = false;
         } else {
             // Si queda atrapada en una esquina, no se teletransporta.
@@ -2787,6 +3394,33 @@ void dibujarColisionadores(const glm::mat4& vista, const glm::mat4& proyeccion) 
     glEnable(GL_CULL_FACE);
 }
 
+// Un mismo modelo de cera y flama se dibuja en las cuatro zonas.
+// Cada instancia se apoya en la altura REAL del terreno y usa el mismo
+// material OBJ/MTL, sin colisiones artificiales que bloqueen al jugador.
+void dibujarVelas() {
+    if (!velaCargada) return;
+    shaderIluminacion.setInt("usarBlendmap", 0);
+    shaderIluminacion.setVectorFloat2("scaleUV", 0.0f, 0.0f);
+    shaderIluminacion.setInt("texture1", 0);
+    glActiveTexture(GL_TEXTURE0);
+    glDisable(GL_CULL_FACE);  // Llama de doble cara del OBJ.
+    glEnable(GL_BLEND);      // Flama_Base_Color.png contiene alfa.
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    for (size_t i = 0; i < POSICIONES_VELAS.size(); ++i) {
+        const glm::vec2& p = POSICIONES_VELAS[i];
+        const float y = terreno.getHeightTerrain(p.x, p.y);
+        glm::mat4 matriz(1.0f);
+        matriz = glm::translate(matriz, glm::vec3(p.x, y, p.y));
+        matriz = glm::rotate(matriz, glm::radians(static_cast<float>(i * 43)),
+                             glm::vec3(0.0f, 1.0f, 0.0f));
+        matriz = glm::scale(matriz, glm::vec3(ESCALA_VELA));
+        matriz = glm::translate(matriz, -APOYO_VELA);
+        modeloVela.render(matriz);
+    }
+    glDisable(GL_BLEND);
+    glEnable(GL_CULL_FACE);
+}
+
 void dibujarDecoracion() {
     shaderIluminacion.setInt("usarBlendmap", 0);
     shaderIluminacion.setInt("texture1", 0);
@@ -2798,6 +3432,9 @@ void dibujarDecoracion() {
                 dibujarModeloDecorativo(instancia);
         }
     }
+
+    // Se dibujan antes del pasto translucido, preservando la profundidad.
+    dibujarVelas();
 
     if (mostrarPasto3D && decoracionCargada[4]) {
         // El pasto se construye con planos cruzados y PNG RGBA.
@@ -2832,6 +3469,8 @@ void dibujarSkybox() {
     glDepthFunc(GL_LEQUAL);
     glCullFace(GL_FRONT); // La esfera se observa desde adentro.
     shaderSkybox.setInt("skybox", 0);
+    // El nuevo cubemap ya contiene los colores nocturnos originales.
+    // La niebla sigue concentrada en el suelo y NO se aplica al cielo.
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_CUBE_MAP, texturaSkybox);
     esferaSkybox.render();
@@ -2840,10 +3479,87 @@ void dibujarSkybox() {
     glDepthFunc(GL_LESS);
 }
 
+// Un solo pase de profundidad por frame. No cargamos modelos adicionales ni
+// modificamos CGALib: cambiamos temporalmente el shader de los objetos.
+void establecerShaderSombras(Shader* shader) {
+    terreno.setShader(shader);
+    if (bardaCargada) barda.setShader(shader);
+    for (size_t i = 0; i < modelosDecoracion.size(); ++i)
+        if (decoracionCargada[i]) modelosDecoracion[i].setShader(shader);
+    if (momiaCargada) modeloMomia.setShader(shader);
+    for (size_t i = 0; i < animacionesExtraMomia.size(); ++i)
+        if (animacionExtraDisponible[i]) animacionesExtraMomia[i].setShader(shader);
+    for (size_t i = 0; i < modelosMariachi.size(); ++i)
+        if (mariachiClipsCargados[i]) modelosMariachi[i].setShader(shader);
+}
+
+void dibujarMapaSombras() {
+    if (!sombrasDisponibles) return;
+    glBindFramebuffer(GL_FRAMEBUFFER, framebufferSombras);
+    glViewport(0, 0, RESOLUCION_SOMBRAS, RESOLUCION_SOMBRAS);
+    glClear(GL_DEPTH_BUFFER_BIT);
+    glEnable(GL_DEPTH_TEST);
+    glDepthMask(GL_TRUE);
+    glDisable(GL_BLEND);
+    glEnable(GL_POLYGON_OFFSET_FILL);
+    glPolygonOffset(1.1f, 2.0f);
+
+    establecerShaderSombras(&shaderProfundidad);
+    shaderProfundidad.setMatrix4("lightSpaceMatrix", 1, GL_FALSE,
+                                 glm::value_ptr(matrizLuz));
+    shaderProfundidad.setInt("numBones", 0);
+    shaderProfundidad.setVectorFloat2("scaleUV", 0.0f, 0.0f);
+    terreno.render();
+    dibujarBarda();
+    // Las lapidas y cruces generan sombras; omitimos pasto alfa para preservar FPS.
+    if (mostrarLapidas) {
+        for (const auto& instancia : decoraciones)
+            if (instancia.modelo != 4) dibujarModeloDecorativo(instancia);
+    }
+    dibujarMomias();
+    dibujarMariachi();
+    // Diagnostico una sola vez: la textura de profundidad debe contener
+    // valores menores que 1.0; si no, no se esta generando shadow mapping.
+    static bool diagnosticoRealizado = false;
+    if (!diagnosticoRealizado) {
+        diagnosticoRealizado = true;
+        constexpr int MUESTRA = 64;
+        std::array<float, MUESTRA * MUESTRA> valores{};
+        glReadPixels((RESOLUCION_SOMBRAS - MUESTRA) / 2,
+                     (RESOLUCION_SOMBRAS - MUESTRA) / 2,
+                     MUESTRA, MUESTRA, GL_DEPTH_COMPONENT, GL_FLOAT,
+                     valores.data());
+        const auto minimo = *std::min_element(valores.begin(), valores.end());
+        const auto maximo = *std::max_element(valores.begin(), valores.end());
+        if (minimo >= 0.99999f) {
+            std::cerr << "[Shadow mapping] AVISO: el centro del mapa de profundidad "
+                         "parece vacio (1.0). Revisa el pase de profundidad.\n";
+        } else {
+            std::cout << "[Shadow mapping] Profundidad capturada: min=" << minimo
+                      << " max=" << maximo << ".\n";
+        }
+        const GLenum errorGL = glGetError();
+        if (errorGL != GL_NO_ERROR)
+            std::cerr << "[Shadow mapping] Error OpenGL: " << errorGL << '\n';
+    }
+    establecerShaderSombras(&shaderIluminacion);
+
+    glDisable(GL_POLYGON_OFFSET_FILL);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, anchoActual, altoActual);
+}
+
 void dibujarEscena() {
     // GLFW puede reportar alto/ancho cero al minimizar: evita aspect ratio invalido.
     if (anchoActual <= 0 || altoActual <= 0) return;
+    // El mapa de profundidad usa la misma geometria/pose que la escena normal.
+    dibujarMapaSombras();
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    // Texture units 0..5 ya son usadas por los modelos y el blendmap.
+    // La unidad 6 queda reservada para la textura de sombras.
+    glActiveTexture(GL_TEXTURE6);
+    glBindTexture(GL_TEXTURE_2D, sombrasDisponibles ? texturaProfundidadSombras : 0);
+    glActiveTexture(GL_TEXTURE0);
     const float aspecto = static_cast<float>(anchoActual) / static_cast<float>(altoActual);
     const float fov = glm::mix(CAMPO_VISION_NORMAL, CAMPO_VISION_APUNTAR,
                                 mezclaApuntado);
@@ -2871,8 +3587,11 @@ void dibujarEscena() {
 }
 
 void liberarRecursos() {
+    // Liberar OpenAL antes de salir, sin depender del contexto de OpenGL.
+    AudioEspacial::liberar();
     if (!ventana) return;
     if (bardaCargada) barda.destroy();
+    if (velaCargada) modeloVela.destroy();
     if (balaCargada) modeloBala.destroy();
     if (momiaCargada) modeloMomia.destroy();
     for (size_t i = 0; i < animacionesExtraMomia.size(); ++i)
@@ -2887,6 +3606,9 @@ void liberarRecursos() {
     cajaColision.destroy();
     esferaColision.destroy();
     shaderColision.destroy();
+    shaderProfundidad.destroy();
+    if (texturaProfundidadSombras) glDeleteTextures(1, &texturaProfundidadSombras);
+    if (framebufferSombras) glDeleteFramebuffers(1, &framebufferSombras);
     shaderSkybox.destroy();
     shaderIluminacion.destroy();
     const GLuint texturas[] = {blendmapID, tierraSecaID, sueloRocaID, pastoSecoID, tierraRemovidaID};
@@ -2909,8 +3631,12 @@ void liberarRecursos() {
 int main() {
     if (!inicializar()) return 1;
     double tiempoAnterior = glfwGetTime();
+    double inicioMedicionFPS = tiempoAnterior;
+    int cuadrosMedidos = 0;
+    constexpr double DURACION_MINIMA_CUADRO = 1.0 / 60.0;
     while (!salir && !glfwWindowShouldClose(ventana)) {
-        const double ahora = glfwGetTime();
+        const double inicioCuadro = glfwGetTime();
+        const double ahora = inicioCuadro;
         deltaTime = static_cast<float>(ahora - tiempoAnterior);
         tiempoAnterior = ahora;
         if (deltaTime > 0.05f) deltaTime = 0.05f;
@@ -2983,9 +3709,30 @@ int main() {
             mariachi.segundosMuerte = std::min(DURACION_MUERTE_MARIACHI,
                                                mariachi.segundosMuerte + deltaTime);
         }
+        // Oido 3D: se actualiza tras mover al jugador y las momias.
+        AudioEspacial::actualizar();
         TimeManager::Instance().CalculateFrameRate(false);
         dibujarEscena();
         glfwSwapBuffers(ventana);
+        // Limitar a 60 FPS incluso en monitores de 120/144/165 Hz.
+        // Conservamos glfwSwapInterval(1) para evitar tearing.
+        const double duracion = glfwGetTime() - inicioCuadro;
+        if (duracion < DURACION_MINIMA_CUADRO) {
+            std::this_thread::sleep_for(
+                std::chrono::duration<double>(DURACION_MINIMA_CUADRO - duracion));
+        }
+        ++cuadrosMedidos;
+        const double fin = glfwGetTime();
+        const double intervalo = fin - inicioMedicionFPS;
+        if (intervalo >= 5.0) {
+            const float fps = static_cast<float>(cuadrosMedidos / intervalo);
+            std::cout << "[FPS] " << fps
+                      << " | Niebla: ON"
+                      << " | Sombras: " << (sombrasDisponibles ? "ON" : "ERROR FBO")
+                      << (fps < 30.0f ? " | AVISO: menos de 30 FPS" : "") << '\n';
+            cuadrosMedidos = 0;
+            inicioMedicionFPS = fin;
+        }
     }
     liberarRecursos();
     return 0;

@@ -7,5 +7,6 @@ uniform samplerCube skybox;
 
 void main()
 {
-    color = texture(skybox, our_uv);
+    // El cubemap nuevo ya es nocturno: sin filtros rojizos ni tinte adicional.
+    color = vec4(texture(skybox, normalize(our_uv)).rgb, 1.0);
 }
