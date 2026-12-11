@@ -218,6 +218,8 @@ double ultimoY = 0.0;
 float desplazamientoX = 0.0f;
 float desplazamientoY = 0.0f;
 float deltaTime = 0.0f;
+// Contador visual de rendimiento: actualizacion cada segundo, sin parpadeo.
+int fpsMostrados = -1;
 
 // Una sola lectura del mando por frame. No modifica ni sustituye teclado/raton.
 struct EntradaXbox {
@@ -1631,6 +1633,27 @@ void dibujarHUDVida() {
             centroY-panelAlto*0.43f,
             texto*0.63f,glm::vec4(0.82f,0.77f,0.67f,1));
     }
+
+    // Medidor de FPS discreto, siempre visible en la esquina superior izquierda.
+    // Dibujo tras los menus para que pueda consultarse incluso en pausa.
+    const float escalaFPS = glm::clamp(pantallaAlto / 720.0f, 0.7f, 1.7f);
+    const float xFPS = 20.0f * escalaFPS;
+    const float yFPS = pantallaAlto - 58.0f * escalaFPS;
+    dibujarRectanguloHUD(xFPS, yFPS, 128.0f * escalaFPS,
+                         38.0f * escalaFPS, pantallaAncho, pantallaAlto,
+                         glm::vec4(0.055f, 0.04f, 0.06f, 0.72f));
+    const glm::vec4 colorFPS = fpsMostrados < 0
+        ? glm::vec4(0.80f, 0.77f, 0.73f, 1.0f)
+        : fpsMostrados < 30
+            ? glm::vec4(1.0f, 0.42f, 0.36f, 1.0f)
+            : fpsMostrados < 45
+                ? glm::vec4(1.0f, 0.81f, 0.42f, 1.0f)
+                : glm::vec4(0.72f, 0.96f, 0.76f, 1.0f);
+    dibujarTextoHUD(fpsMostrados < 0 ? "FPS: --" :
+                    "FPS: " + std::to_string(fpsMostrados),
+                    xFPS + 12.0f * escalaFPS,
+                    yFPS + 11.0f * escalaFPS,
+                    2.0f * escalaFPS, pantallaAncho, pantallaAlto, colorFPS);
 
     glBindVertexArray(static_cast<GLuint>(vaoPrevio));
     glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(bufferPrevio));
@@ -3633,6 +3656,8 @@ int main() {
     double tiempoAnterior = glfwGetTime();
     double inicioMedicionFPS = tiempoAnterior;
     int cuadrosMedidos = 0;
+    double inicioMedicionHUD = tiempoAnterior;
+    int cuadrosHUD = 0;
     constexpr double DURACION_MINIMA_CUADRO = 1.0 / 60.0;
     while (!salir && !glfwWindowShouldClose(ventana)) {
         const double inicioCuadro = glfwGetTime();
@@ -3694,7 +3719,7 @@ int main() {
             camara->moveRightCamera(true, deltaTime);
         if (glfwGetMouseButton(ventana, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS)
             camara->mouseMoveCamera(desplazamientoX, desplazamientoY, deltaTime);
-        // Si la camara esta libre, W/A/S/D la desplazan; el personaje se queda quieto.
+        // Si la camara esta libre, W/A/S/D la desplazan, el personaje se queda quieto.
         } 
         desplazamientoX = 0.0f;
         desplazamientoY = 0.0f;
@@ -3714,7 +3739,7 @@ int main() {
         TimeManager::Instance().CalculateFrameRate(false);
         dibujarEscena();
         glfwSwapBuffers(ventana);
-        // Limitar a 60 FPS incluso en monitores de 120/144/165 Hz.
+        // Limitar a 60 FPS
         // Conservamos glfwSwapInterval(1) para evitar tearing.
         const double duracion = glfwGetTime() - inicioCuadro;
         if (duracion < DURACION_MINIMA_CUADRO) {
@@ -3722,7 +3747,15 @@ int main() {
                 std::chrono::duration<double>(DURACION_MINIMA_CUADRO - duracion));
         }
         ++cuadrosMedidos;
+        ++cuadrosHUD;
         const double fin = glfwGetTime();
+        // El contador visible se promedia cada segundo incluyendo VSync/limite a 60.
+        const double intervaloHUD = fin - inicioMedicionHUD;
+        if (intervaloHUD >= 1.0) {
+            fpsMostrados = static_cast<int>(std::lround(cuadrosHUD / intervaloHUD));
+            cuadrosHUD = 0;
+            inicioMedicionHUD = fin;
+        }
         const double intervalo = fin - inicioMedicionFPS;
         if (intervalo >= 5.0) {
             const float fps = static_cast<float>(cuadrosMedidos / intervalo);
